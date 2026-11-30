@@ -25,7 +25,7 @@ def load_config(config_path: str | Path) -> dict:
     if missing_sections:
         raise ValueError(f"Missing configuration sections: {', '.join(missing_sections)}")
 
-    config_dir = config_path.parent
+    config_dir = config_path.parent.parent
     for key in ("project_dir", "data_root", "output_dir"):
         path = Path(config[key]).expanduser()
         config[key] = path if path.is_absolute() else config_dir / path
