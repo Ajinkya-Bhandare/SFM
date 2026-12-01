@@ -6,12 +6,32 @@ import plotly.graph_objects as go
 from matplotlib import pyplot as plt
 
 
+def _finish_mpl(fig, save_path=None, show=True):
+    """Save a matplotlib figure (if save_path) and show or close it."""
+    if save_path is not None:
+        fig.savefig(str(save_path), dpi=150, bbox_inches="tight")
+    if show:
+        plt.show()
+    else:
+        plt.close(fig)
+    return fig
+
+
+def _finish_plotly(fig, save_path=None, show=True):
+    """Save a plotly figure as interactive HTML (if save_path) and optionally show it."""
+    if save_path is not None:
+        fig.write_html(str(save_path))
+    if show:
+        fig.show()
+    return fig
+
+
 def draw_keypoints_on_image(image: np.ndarray, keypoints: list[cv2.KeyPoint], color: tuple = (0, 255, 0)) -> np.ndarray:
     """Draw keypoints on the image."""
     return cv2.drawKeypoints(image, keypoints, None, color=color)
 
 
-def plot_point_cloud(landmarks):
+def plot_point_cloud(landmarks, title="GTSAM Point Cloud Colored from Image Observations", save_path=None, show=True):
     # Get point cloud from the optimized result
     point_cloud = []
     point_colors = []
@@ -41,11 +61,11 @@ def plot_point_cloud(landmarks):
         ]
     )
     cloud_figure.update_layout(
-        title="GTSAM Point Cloud Colored from Image Observations",
-        scene=dict(xaxis_title="X", yaxis_title="Y", zaxis_title="Z"),
+        title=title,
+        scene=dict(xaxis_title="X (world units)", yaxis_title="Y (world units)", zaxis_title="Z (world units)"),
         height=700,
     )
-    cloud_figure.show()
+    return _finish_plotly(cloud_figure, save_path, show)
 
 
 def plot_image_keypoints(images, keypoint_cache, img_id, color_by="camera_dist", cmap="turbo", s=6, ax=None):
@@ -71,7 +91,8 @@ def plot_image_keypoints(images, keypoint_cache, img_id, color_by="camera_dist",
     ax.axis("off")
     plt.show()
 
-def draw_matches(img1, keypoints1, img2, keypoints2, matches, showKeypoints=True):
+def draw_matches(img1, keypoints1, img2, keypoints2, matches, showKeypoints=True,
+                 title="Matches between Images", save_path=None, show=True):
 
     print(f"Number of matches: {len(matches)}")
     print(f"keypoints1 size: {len(keypoints1)}")
@@ -91,12 +112,14 @@ def draw_matches(img1, keypoints1, img2, keypoints2, matches, showKeypoints=True
         flags=flags
     )
 
-    plt.figure(figsize=(10, 10))
-    plt.imshow(img_matches)
-    plt.title(f"Matches between Images")
-    plt.show()
+    fig = plt.figure(figsize=(10, 10))
+    plt.imshow(cv2.cvtColor(img_matches, cv2.COLOR_BGR2RGB))
+    plt.title(f"{title} ({len(matches)} matches)")
+    plt.xlabel("x (px) - left image | right image")
+    plt.ylabel("y (px)")
+    return _finish_mpl(fig, save_path, show)
 
-def plot_matrix_and_histogram(matrix, title, scale_label, xlabel, ylabel):
+def plot_matrix_and_histogram(matrix, title, scale_label, xlabel, ylabel, save_path=None, show=True):
     fig, axes = plt.subplots(1, 2, figsize=(14, 6))
     # 1. Matrix heatmap
     im = axes[0].imshow(
@@ -130,7 +153,7 @@ def plot_matrix_and_histogram(matrix, title, scale_label, xlabel, ylabel):
     axes[1].grid(axis="y", alpha=0.3)
 
     plt.tight_layout()
-    plt.show()
+    return _finish_mpl(fig, save_path, show)
 
 def draw_epipolar_lines(img1, img2, pts1, pts2, F, n=12, seed=1):
     rng = np.random.default_rng(seed)
@@ -183,14 +206,15 @@ def _camera_frustum_traces(poses, scale=0.1, color="red", cam_ids=None):
     ]
 
 
-def plot_cameras_and_points(landmarks, poses, frustum_scale=None, point_size=2, title="Cameras and Tiepoints"):
+def plot_cameras_and_points(landmarks, poses, frustum_scale=None, point_size=2, title="Cameras and Tiepoints",
+                            save_path=None, show=True):
     """Plot tiepoints (colored like plot_point_cloud) with camera frustums.
 
     landmarks: list of Tiepoint with .position (3,) and .color (BGR).
     poses: dict {cam_idx: (R, t)} with x_cam = R @ X_world + t.
     frustum_scale: frustum depth in world units; default 5% of the scene extent.
     """
-    title = f"Cameras and {len(landmarks)} Tiepoints"
+    title = f"{title} ({len(poses)} cameras, {len(landmarks)} tiepoints)"
     valid = [lm for lm in landmarks if lm.position is not None]
     pts = np.array([np.asarray(lm.position, dtype=float).reshape(3) for lm in valid])
     colors = ["rgb({},{},{})".format(r, g, b) for b, g, r in (lm.color for lm in valid)]
@@ -204,9 +228,10 @@ def plot_cameras_and_points(landmarks, poses, frustum_scale=None, point_size=2, 
                      hovertemplate="x=%{x:.3f}<br>y=%{y:.3f}<br>z=%{z:.3f}<extra></extra>"),
         *_camera_frustum_traces(poses, scale=frustum_scale),
     ])
-    fig.update_layout(title=title, scene=dict(xaxis_title="X", yaxis_title="Y", zaxis_title="Z", aspectmode="data"),
+    fig.update_layout(title=title, scene=dict(xaxis_title="X (world units)", yaxis_title="Y (world units)",
+                                              zaxis_title="Z (world units)", aspectmode="data"),
                       height=700)
-    fig.show()
+    return _finish_plotly(fig, save_path, show)
 
 
 def compute_reprojection_errors(landmarks, poses, K):
@@ -233,7 +258,7 @@ def compute_reprojection_errors(landmarks, poses, K):
     return per_cam
 
 
-def plot_reprojection_errors(landmarks, poses, K, bins=50, clip_percentile=99.5):
+def plot_reprojection_errors(landmarks, poses, K, bins=50, clip_percentile=99.5, title=None, save_path=None, show=True):
     """Left: per-camera reprojection error (box plot + mean/RMS). Right: histogram of all errors."""
     per_cam = compute_reprojection_errors(landmarks, poses, K)
     cams = sorted(per_cam)
@@ -256,5 +281,8 @@ def plot_reprojection_errors(landmarks, poses, K, bins=50, clip_percentile=99.5)
     ax2.axvline(np.median(all_err), color="k", ls=":", label=f"median {np.median(all_err):.2f}px")
     ax2.set_xlabel("reprojection error (px)"); ax2.set_ylabel("count")
     ax2.set_title(f"All reprojection errors (N={len(all_err)}, clipped at p{clip_percentile})"); ax2.legend()
-    plt.tight_layout(); plt.show()
+    if title:
+        fig.suptitle(title)
+    plt.tight_layout()
+    _finish_mpl(fig, save_path, show)
     return per_cam
