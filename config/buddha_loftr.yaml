@@ -4,6 +4,11 @@ detector: 'LOFTR'
 # detector: 'SuperPoint'
 matcher: 'bf'
 
+# Feature detection density: low | medium | high | precise
+# low/medium/high use standard presets (detectors/presets.py) for the active detector;
+# precise uses the detector section below (sift/orb/loftr/superpoint) exactly as written.
+feature_quality: 'low'
+
 sift:
   nfeatures: 0
   nOctaveLayers: 5

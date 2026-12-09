@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import sys
+from collections import OrderedDict
 from pathlib import Path
 
 import cv2
@@ -30,6 +31,9 @@ def load_config(config_path: str | Path) -> dict:
         path = Path(config[key]).expanduser()
         config[key] = path if path.is_absolute() else config_dir / path
     config["output_dir"].mkdir(parents=True, exist_ok=True)
+
+    from detectors.presets import resolve_feature_settings
+    resolve_feature_settings(config)
     # sys.path.insert(0, str(config["project_dir"]))
     return config
 
@@ -44,8 +48,68 @@ def output_path(config: dict, name: str, sequence_name: str, detector: str=None)
     return config["output_dir"] / filename
 
 
-def load_images_from_sequence(image_dir: str | Path, config: dict) -> list[np.ndarray]:
-    """Load supported, non-masked images in deterministic filename order."""
+class ImageSequence:
+    """Lazy, index-addressable image sequence.
+
+    Only the file paths are kept in memory; ``seq[i]`` reads image ``i`` from disk
+    when it is needed. A small LRU cache (default 2 images) avoids re-reading the
+    same image in tight loops such as pairwise matching, while keeping RAM bounded.
+    """
+
+    def __init__(self, paths, cache_size: int = 2):
+        self.paths = [Path(p) for p in paths]
+        self.cache_size = max(0, int(cache_size))
+        self._cache: OrderedDict[int, np.ndarray] = OrderedDict()
+        self._shapes: dict[int, tuple] = {}
+
+    def __len__(self) -> int:
+        return len(self.paths)
+
+    def __iter__(self):
+        for i in range(len(self)):
+            yield self[i]
+
+    def __getitem__(self, index: int) -> np.ndarray:
+        if isinstance(index, slice):
+            raise TypeError("ImageSequence does not support slicing; index images one at a time.")
+        index = int(index)
+        if index < 0:
+            index += len(self)
+        if not 0 <= index < len(self):
+            raise IndexError(f"Image index {index} out of range for {len(self)} images")
+
+        if index in self._cache:
+            self._cache.move_to_end(index)
+            return self._cache[index]
+
+        image = cv2.imread(str(self.paths[index]))
+        if image is None:
+            raise ValueError(f"Could not read image: {self.paths[index]}")
+        self._shapes[index] = image.shape
+        if self.cache_size:
+            self._cache[index] = image
+            while len(self._cache) > self.cache_size:
+                self._cache.popitem(last=False)
+        return image
+
+    def path(self, index: int) -> Path:
+        return self.paths[index]
+
+    def shape(self, index: int) -> tuple:
+        """Image shape; loads the image once if it has not been seen yet."""
+        if index not in self._shapes:
+            self[index]
+        return self._shapes[index]
+
+    def clear_cache(self) -> None:
+        self._cache.clear()
+
+
+def load_images_from_sequence(image_dir: str | Path, config: dict, cache_size: int = 2) -> ImageSequence:
+    """Collect supported, non-masked image paths in deterministic filename order.
+
+    Images are not read here; they are loaded lazily on access (see ImageSequence).
+    """
     image_dir = Path(image_dir)
     extensions = {extension.lower() for extension in config["images"]["extensions"]}
     excluded = config["images"].get("exclude_patterns", [])
@@ -56,15 +120,8 @@ def load_images_from_sequence(image_dir: str | Path, config: dict) -> list[np.nd
         and not any(path.match(pattern) for pattern in excluded)
     )
 
-    images = []
-    for image_path in image_paths:
-        image = cv2.imread(str(image_path))
-        if image is None:
-            raise ValueError(f"Could not read image: {image_path}")
-        images.append(image)
-
-    print(f"Loaded {len(images)} images from sequence {image_dir}")
-    return images
+    print(f"Found {len(image_paths)} images in sequence {image_dir}")
+    return ImageSequence(image_paths, cache_size=cache_size)
 
 # Generate a stable configuration hash
 def hash_config(config, base_cache_dir):

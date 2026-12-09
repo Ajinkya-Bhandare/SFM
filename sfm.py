@@ -40,6 +40,7 @@ from tqdm import tqdm
 
 import fund_mat_xp as fx
 from cache import load_cache_EFmatrix, load_cache_optimized, save_cache_EFmatrix, save_cache_optimized
+from detectors.presets import DETECTOR_SECTIONS
 from config_io import hash_config, load_config, load_images_from_sequence, output_path
 from fund_mat import essential_from_fundamental, recover_pose
 from fund_mat_xp import estimate_F_ransac
@@ -226,7 +227,11 @@ def build_detector(config: dict, detector_type: str):
     if detector_type == "SuperPoint":
         from detectors.superpoint_detector import SuperPointDetector
 
-        return SuperPointDetector()
+        sp = config.get("superpoint") or {}
+        return SuperPointDetector(
+            max_keypoints=sp.get("max_keypoints", -1),
+            keypoint_threshold=sp.get("keypoint_threshold", 0.005),
+        )
     raise ValueError(f"Unknown detector type: {detector_type}")
 
 
@@ -254,6 +259,7 @@ def run(args) -> None:
     config = load_config(args.config)
     seq_name = config["sequence_name"]
     detector_type = config["detector"]
+    detector_section = DETECTOR_SECTIONS[detector_type]
     base_cache_dir = args.cache_dir or config.get("cache_dir", "cache")
 
     cache_dir, config_hash = hash_config(config, base_cache_dir)
@@ -265,6 +271,8 @@ def run(args) -> None:
     attach_log_file(log_path, args.log_buffer)
     log.info("Run started with config %s", Path(args.config).resolve())
     log.info("Log file: %s", log_path)
+    log.info("Feature quality: %s -> %s settings: %s",
+             config["feature_quality"], detector_section, config[detector_section])
 
     tracks_file_path = output_path(config, "feature_tracks", seq_name, detector_type)
     ply_file_path = output_path(config, "point_cloud", seq_name, detector_type)

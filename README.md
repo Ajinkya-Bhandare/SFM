@@ -31,6 +31,15 @@ python sfm.py \
 | `--check-pair I J` | `1 2` | Image pair used for the F/E sanity check vs OpenCV and the epipolar-line plot |
 | `--log-level` | `INFO` | `DEBUG`, `INFO`, `WARNING` or `ERROR` |
 
+### Feature detection quality
+
+Set `feature_quality` in the YAML to `low`, `medium`, `high` or `precise`:
+
+- `low` / `medium` / `high` take standard presets for the active detector from [`detectors/presets.py`](detectors/presets.py) (SIFT/ORB: `nfeatures` and thresholds; LoFTR: `scale_factor` and `confidence_threshold`; SuperPoint: `max_keypoints` and `keypoint_threshold`). Detector keys the preset doesn't set (e.g. `sift.matcher_type`) still come from the YAML.
+- `precise` (the default if the key is missing) uses the detector's YAML section (`sift`, `orb`, `loftr`, `superpoint`) exactly as written.
+
+The resolved settings are logged and included in the config hash, so each quality level gets its own cache/output folder.
+
 Optional config keys read by the script: `K` (3×3 intrinsics, defaults to the calibrated K), `min_F_inliers`, `F_ransac_threshold`, `reprojection_error`, `min_pnp_points`, `min_triangulation_angle_deg`, `optimize_K`, `ba_max_iterations`, `ba_relative_error_tol`, `ba_absolute_error_tol`.
 
 ## Outputs

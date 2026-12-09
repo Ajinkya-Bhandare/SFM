@@ -5,24 +5,29 @@ import numpy as np
 
 
 def assign_landmark_colors(landmarks, images):
+    """Colour each landmark by averaging the pixel colour of its observations.
 
-    for landmark in landmarks:
-        colors = []
+    Observations are grouped per image so every image is loaded from disk only once
+    (``images`` may be a lazy ImageSequence).
+    """
+    by_image = defaultdict(list)  # img_id -> [(landmark_idx, x, y)]
+    for li, landmark in enumerate(landmarks):
+        for img_id, (x, y) in landmark.keypoints.items():
+            by_image[img_id].append((li, int(round(x)), int(round(y))))
 
-        for img_id, observations in landmark.keypoints.items():
-            image = images[img_id]
-            h, w = image.shape[:2]
+    color_sum = np.zeros((len(landmarks), 3), dtype=np.float64)
+    color_cnt = np.zeros(len(landmarks), dtype=np.int64)
+    for img_id, obs in by_image.items():
+        image = images[img_id]
+        h, w = image.shape[:2]
+        obs = np.asarray(obs, dtype=np.int64)
+        li, x, y = obs[:, 0], obs[:, 1], obs[:, 2]
+        ok = (x >= 0) & (x < w) & (y >= 0) & (y < h)
+        np.add.at(color_sum, li[ok], image[y[ok], x[ok], :3])
+        np.add.at(color_cnt, li[ok], 1)
 
-            # x, y = observations.tolist().pt
-            x,y = observations
-            x = int(round(x))
-            y = int(round(y))
-
-            if 0 <= x < w and 0 <= y < h:
-                colors.append(image[y, x, :3])
-
-        if colors:
-            landmark.color = np.mean(colors, axis=0).astype(np.uint8)
+    for li in np.nonzero(color_cnt)[0]:
+        landmarks[li].color = (color_sum[li] / color_cnt[li]).astype(np.uint8)
 
     return landmarks
 
@@ -47,6 +52,12 @@ def distance_from_camera_center(X, R, t):
     X = np.asarray(X, dtype=float).reshape(-1, 3)
     t = np.asarray(t, dtype=float).reshape(1, 3)
     return np.linalg.norm(X @ np.asarray(R, dtype=float).T + t, axis=1)
+
+
+def _image_shape(images, img_id):
+    """Shape of one image without keeping it in memory when `images` is lazy."""
+    shape = getattr(images, "shape", None)
+    return shape(img_id) if callable(shape) else images[img_id].shape
 
 
 def build_keypoint_cache(landmarks, images, poses):
@@ -80,7 +91,7 @@ def build_keypoint_cache(landmarks, images, poses):
         cache[img_id] = {
             "landmark_id": landmark_id,
             "xy": xy,
-            "image_dist": distance_from_image_center(xy, images[img_id].shape),
+            "image_dist": distance_from_image_center(xy, _image_shape(images, img_id)),
             "camera_dist": camera_dist,
         }
     return cache

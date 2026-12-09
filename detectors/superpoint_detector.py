@@ -9,7 +9,7 @@ from transformers import AutoImageProcessor, SuperPointForKeypointDetection
 MODEL_ID = "magic-leap-community/superpoint"
 
 class SuperPointDetector:
-    def __init__(self):
+    def __init__(self, max_keypoints=-1, keypoint_threshold=0.005):
 
         # 1. Select device (CUDA is strongly recommended for transformer-based inference)
         self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -17,8 +17,11 @@ class SuperPointDetector:
         # Load model and processor
         self.processor = AutoImageProcessor.from_pretrained(MODEL_ID)
 
+        # max_keypoints=-1 keeps every keypoint above keypoint_threshold
         self.model = SuperPointForKeypointDetection.from_pretrained(
-            MODEL_ID
+            MODEL_ID,
+            max_keypoints=max_keypoints,
+            keypoint_threshold=keypoint_threshold,
         ).to(self.device)
 
         self.model.eval()

@@ -1,0 +1,5 @@
+*.yaml
+*.pyc
+*.ipynb_checkpoints/*
+**/cache/*
+**/outputs/*
