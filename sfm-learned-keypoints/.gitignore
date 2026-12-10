@@ -1,0 +1,16 @@
+# Data and results live in Google Drive, not in the repository
+datasets/
+datasets_prepared/
+outputs/
+results/
+*.7z
+*.zip
+*.tar.gz
+*.h5
+*.bin
+*.ply
+
+# Python and notebook clutter
+__pycache__/
+*.pyc
+.ipynb_checkpoints/
