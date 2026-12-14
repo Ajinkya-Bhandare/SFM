@@ -10,13 +10,14 @@ import cv2
 import numpy as np
 
 import prepared_data as pdx
-from loaders.loader_common import (DatasetLoader, IMAGE_EXTS, download, extract, list_images,
-                           select_cluster, write_colmap_text)
+from loader_common import (DatasetLoader, IMAGE_EXTS, download, extract, list_images,
+                           select_cluster, tmp_dir, write_colmap_text)
 
 # ====================================================================== PhotoTourism
 class PhotoTourismLoader(DatasetLoader):
     name = "phototourism"
     description = "IMC 2020 PhotoTourism: landmark photos with reference poses"
+    # Raw data: data/phototourism/<scene>/dense/{images,sparse,stereo} (the extracted archive).
     URL = "https://www.cs.ubc.ca/research/kmyi_data/imw2020/TrainingData/{scene}.tar.gz"
     SCENES = {  # archive sizes from the dataset page
         "reichstag": "0.2G", "temple_nara_japan": "3.0G", "palace_of_westminster": "3.2G",
@@ -73,13 +74,15 @@ class PhotoTourismLoader(DatasetLoader):
         return poses, cameras
 
     def _source(self, scene):
-        # 1. An extracted folder already in Drive.
-        folder = self.raw_dir() / scene
-        if folder.exists() and self._has_poses(folder):
-            return folder
-        # 2. The archive in Drive (downloaded if missing), extracted to local disk.
-        archive = download(self.URL.format(scene=scene), self.raw_dir() / f"{scene}.tar.gz")
-        return extract(archive, Path("/content/tmp_pt"))
+        # 1. An extracted folder.
+        for raw in self.raw_dirs():
+            folder = raw / scene
+            if folder.exists() and self._has_poses(folder):
+                return folder
+        # 2. The archive (downloaded if missing), extracted to scratch space.
+        archive = self.find_raw(f"{scene}.tar.gz") or download(self.URL.format(scene=scene),
+                                                                self.raw_dir() / f"{scene}.tar.gz")
+        return extract(archive, tmp_dir("phototourism"))
 
     def prepare(self, scene, n_images=60, anchor=None):
         if self.is_prepared(scene):
@@ -114,7 +117,7 @@ class PhotoTourismLoader(DatasetLoader):
             n = pdx.import_scene(self.name, scene, image_dir, gt_dir=gt_dir,
                                  source=self.URL.format(scene=scene),
                                  notes=f"cluster of {len(chosen)} images (seed {pdx.DATA_SEED})")
-        shutil.rmtree("/content/tmp_pt", ignore_errors=True)
+        shutil.rmtree(tmp_dir("phototourism"), ignore_errors=True)
         print(f"Prepared phototourism/{scene}: {n} images with reference poses")
 
     def _prepare_from_colmap(self, scene, src, n_images, anchor):
@@ -145,5 +148,5 @@ class PhotoTourismLoader(DatasetLoader):
             n = pdx.import_scene(self.name, scene, image_dir, gt_dir=gt_dir,
                                  source=self.URL.format(scene=scene),
                                  notes=f"cluster of {len(chosen)} images (seed {pdx.DATA_SEED}); poses from the COLMAP model")
-        shutil.rmtree("/content/tmp_pt", ignore_errors=True)
+        shutil.rmtree(tmp_dir("phototourism"), ignore_errors=True)
         print(f"Prepared phototourism/{scene}: {n} images with reference poses")

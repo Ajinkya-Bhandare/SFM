@@ -82,23 +82,45 @@ def _sampson_batch(xp, F, pts1, pts2):
     return num / xp.maximum(den, 1e-12)
 
 
-def _score_chunk(xp, pts1, pts2, samples, thresh2):
-    """Fit F on every sample set and count inliers. samples: (H, 8) int -> (counts (H,), F (H,3,3))."""
+def _score_chunk(xp, pts1, pts2, samples, thresh2, valid=None):
+    """Fit F on every sample set and count inliers. samples: (H, 8) int -> (counts (H,), F (H,3,3)).
+    valid: optional (n,) bool; padded points (False) are never counted."""
     F = _eight_point_batch(xp, pts1[samples], pts2[samples])
     d = _sampson_batch(xp, F, pts1, pts2)
     ok = xp.isfinite(F).all(axis=(1, 2))
-    counts = xp.where(ok, (d < thresh2).sum(axis=1), 0)
+    inl = d < thresh2
+    if valid is not None:
+        inl = inl & valid[None, :]
+    counts = xp.where(ok, inl.sum(axis=1), 0)
     return counts, F
 
 
 @lru_cache(maxsize=None)
 def _jitted_score():
-    return jax.jit(lambda p1, p2, s, t2: _score_chunk(jnp, p1, p2, s, t2))
+    return jax.jit(lambda p1, p2, s, t2, v: _score_chunk(jnp, p1, p2, s, t2, v))
 
 
-def _score(backend, pts1, pts2, samples, thresh2):
+def _bucket(n):
+    """Padded length for jax: powers of two, so jit compiles once per bucket, not once per pair."""
+    return max(64, 1 << (int(n) - 1).bit_length())
+
+
+def _padded_device_arrays(pts1, pts2):
+    """Pad on the host (NumPy) to the bucket size and move to the device once per pair.
+
+    Any *eager* jax op on a new shape compiles a kernel (seconds on GPU), so nothing shaped by
+    the match count may run in jax except the jitted, bucketed scorer.
+    """
+    n = len(pts1)
+    m = _bucket(n)
+    p1 = np.zeros((m, 2)); p1[:n] = pts1
+    p2 = np.zeros((m, 2)); p2[:n] = pts2
+    return jnp.asarray(p1), jnp.asarray(p2), jnp.asarray(np.arange(m) < n)
+
+
+def _score(backend, pts1, pts2, samples, thresh2, valid=None):
     if backend == "jax":
-        counts, F = _jitted_score()(pts1, pts2, samples, thresh2)
+        counts, F = _jitted_score()(pts1, pts2, jnp.asarray(samples), thresh2, valid)
     else:
         counts, F = _score_chunk(np, pts1, pts2, samples, thresh2)
     return np.asarray(counts), np.asarray(F)
@@ -139,7 +161,10 @@ def estimate_F_ransac(pts1, pts2, thresh=1.0, confidence=0.999, max_iters=5000,
         return None, np.zeros(n, dtype=bool)
 
     rng = np.random.default_rng(seed)
-    p1, p2 = xp.asarray(pts1), xp.asarray(pts2)
+    if backend == "jax":
+        p1, p2, valid = _padded_device_arrays(pts1, pts2)
+    else:
+        p1, p2, valid = pts1, pts2, None
     thresh2 = float(thresh) ** 2
     best_count, best_F = 0, None
     done, iters = 0, max_iters
@@ -147,7 +172,7 @@ def estimate_F_ransac(pts1, pts2, thresh=1.0, confidence=0.999, max_iters=5000,
         h = min(chunk, max_iters - done) if backend == "numpy" else chunk  # fixed shape -> one jit compile
         # 8 distinct indices per hypothesis (row-wise random permutation prefix)
         samples = np.argpartition(rng.random((h, n)), 7, axis=1)[:, :8]
-        counts, Fs = _score(backend, p1, p2, xp.asarray(samples), thresh2)
+        counts, Fs = _score(backend, p1, p2, samples, thresh2, valid)
         done += h
         b = int(np.argmax(counts))
         if counts[b] > best_count:
@@ -157,10 +182,11 @@ def estimate_F_ransac(pts1, pts2, thresh=1.0, confidence=0.999, max_iters=5000,
 
     if best_count < 8:
         return None, np.zeros(n, dtype=bool)
-    best_mask = sampson_distance(best_F, pts1, pts2, backend) < thresh2
+    # One-off refit on the host: tiny work, and in jax every new shape would compile a kernel.
+    best_mask = sampson_distance(best_F, pts1, pts2, "numpy") < thresh2
     if best_mask.sum() < 8:
         return None, best_mask
-    F = eight_point(pts1[best_mask], pts2[best_mask], backend)  # refit on all inliers
+    F = eight_point(pts1[best_mask], pts2[best_mask], "numpy")  # refit on all inliers
     if F is None:
         return None, best_mask
-    return F, sampson_distance(F, pts1, pts2, backend) < thresh2
+    return F, sampson_distance(F, pts1, pts2, "numpy") < thresh2

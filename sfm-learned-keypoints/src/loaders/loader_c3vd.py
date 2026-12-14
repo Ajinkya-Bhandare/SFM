@@ -11,30 +11,41 @@ import numpy as np
 
 import prepared_data as pdx
 from loader_common import (DatasetLoader, IMAGE_EXTS, download, extract, list_images,
-                           select_cluster, write_colmap_text)
+                           select_cluster, tmp_dir, write_colmap_text)
 
 # ====================================================================== C3VD
 class C3VDLoader(DatasetLoader):
     name = "c3vd"
     description = "C3VD colonoscopy video with ground-truth camera poses"
+    ALIASES = ("C3VD",)
     _EXCLUDE = ("depth", "normal", "flow", "occlusion", "coverage")
 
     def scenes(self):
-        """Videos found in Drive: folders, or zip files not yet extracted."""
-        d = self.raw_dir()
-        if not d.exists():
-            return []
-        return sorted({p.stem if p.suffix == ".zip" else p.name for p in d.iterdir()
-                       if p.is_dir() or p.suffix == ".zip"})
+        """Videos found under raw_dir(): folders or zip files that contain a pose.txt
+        (other downloads, such as the 3D models of the colon molds, are left out)."""
+        import zipfile
+        found = set()
+        for p in (p for d in self.raw_dirs() for p in d.iterdir()):
+            if p.is_dir() and any(p.rglob("pose.txt")):
+                found.add(p.name)
+            elif p.suffix == ".zip":
+                try:
+                    with zipfile.ZipFile(p) as z:
+                        if any(n.endswith("pose.txt") for n in z.namelist()):
+                            found.add(p.stem)
+                except zipfile.BadZipFile:
+                    pass
+        return sorted(found)
 
     def _source(self, video):
-        # C3VD has no single download link; put each video's folder or zip in Drive under raw_dir().
-        folder = self.raw_dir() / video
-        if folder.exists() and any(folder.rglob("pose.txt")):
-            return folder
-        archive = self.raw_dir() / f"{video}.zip"
-        if archive.exists():
-            return extract(archive, Path("/content/tmp_c3vd") / video)
+        # C3VD has no single download link; put each video's folder or zip under raw_dir().
+        for raw in self.raw_dirs():
+            folder = raw / video
+            if folder.exists() and any(folder.rglob("pose.txt")):
+                return folder
+        archive = self.find_raw(f"{video}.zip")
+        if archive is not None:
+            return extract(archive, tmp_dir("c3vd") / video)
         raise FileNotFoundError(f"Put the C3VD video '{video}' (folder or zip) in {self.raw_dir()}")
 
     def _frames(self, folder):

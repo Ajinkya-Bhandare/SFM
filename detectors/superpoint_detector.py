@@ -1,5 +1,3 @@
-from pyexpat import model
-
 import torch
 import cv2
 # Initialize SuperPoint model here
@@ -88,9 +86,9 @@ class SuperPointDetector:
         if desc1.ndim == 2:
             desc1 = desc1.unsqueeze(0)
 
-        # Image sizes: (width, height)
-        h0, w0 = img0.shape[:2]
-        h1, w1 = img1.shape[:2]
+        # Image sizes: (width, height). img0/img1 may be images or (height, width) tuples.
+        h0, w0 = img0.shape[:2] if hasattr(img0, "shape") else img0[:2]
+        h1, w1 = img1.shape[:2] if hasattr(img1, "shape") else img1[:2]
 
         image_size0 = torch.tensor(
             [[w0, h0]],

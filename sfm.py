@@ -1,22 +1,24 @@
 """Structure-from-Motion pipeline (script version of v0.ipynb).
 
 Pipeline:
-    1. Load config + images
-    2. Detect / match features for every image pair (cached)
-    3. Estimate F / E / relative pose per pair with RANSAC, drop epipolar outliers (cached)
-    4. Build feature tracks -> landmarks
-    5. Incremental global pose recovery (PnP + triangulation)
-    6. Bundle adjustment with GTSAM
-    7. Save point cloud (.ply), debug plots and a timestamped log to the output directory
+    1. Load config + images; group images into cameras and set up K per camera (cameras.py)
+    2. Select image pairs (exhaustive / retrieval / sequential) and match them; features and
+       matches stream into a resumable HDF5 cache (matching.py)
+    3. F-RANSAC per pair, drop epipolar outliers (cached; independent of K)
+    4. E / relative pose per pair from F and each image's K, view graph, feature tracks
+    5. Incremental global pose recovery (PnP + triangulation, optional local / global BA)
+    6. Final bundle adjustment with GTSAM (optionally refining one K per camera)
+    7. Save point cloud (.ply), cameras (poses + K: .json, .npz, COLMAP text), debug plots
+       and a timestamped log to outputs/<run hash>/
 
 Usage:
-    python sfm.py --config config/buddha_loftr.yaml
+    python sfm.py --config config/afr/buddha_loftr.yaml
 """
 from __future__ import annotations
 
 import argparse
-import copy
-import itertools
+import hashlib
+import json
 import logging
 import os
 import sys
@@ -26,27 +28,30 @@ from datetime import datetime
 from io import StringIO
 from pathlib import Path
 
+# jax (F-RANSAC) would otherwise grab 75% of the GPU at its first use, leaving too little for
+# torch (LoFTR / SuperPoint / retrieval) in the same process. Must be set before jax is imported.
+os.environ.setdefault("XLA_PYTHON_CLIENT_PREALLOCATE", "false")
+
 import matplotlib
 
 matplotlib.use("Agg")  # never open windows; every figure is saved to disk
 
 import cv2
-import gtsam
 import networkx as nx
 import numpy as np
-from joblib import Parallel, delayed
 from matplotlib import pyplot as plt
 from tqdm import tqdm
 
 import fund_mat_xp as fx
-from cache import load_cache_EFmatrix, load_cache_optimized, save_cache_EFmatrix, save_cache_optimized
+from camera_io import save_reconstruction
+from cameras import build_camera_rig
 from detectors.presets import DETECTOR_SECTIONS
-from config_io import hash_config, load_config, load_images_from_sequence, output_path
+from config_io import ImageSequence, hash_config, load_config, load_images_from_sequence, output_path
 from fund_mat import essential_from_fundamental, recover_pose
 from fund_mat_xp import estimate_F_ransac
-from geometry import _reprojection_errors, epipolar_error_px, get_pair_points, recover_global_poses, rot_angle_deg
-from gtsam_graph_builder import build_gtsam_graph_for_calibration, build_gtsam_graph_precalibrated, filter_graph
+from geometry import _reprojection_errors, epipolar_error_px, recover_global_poses, rot_angle_deg
 from landmarks import assign_landmark_colors
+from matching import MatchStore, run_matching, select_pairs, verified_pairs, verify_pairs
 from point_tracker import PointTracker
 from sfm_utils import Tiepoint, save_ply_point_cloud, save_tracks
 from visualization import (
@@ -61,12 +66,58 @@ from visualization import (
 
 log = logging.getLogger("sfm")
 
-# Calibrated intrinsics used in the notebook (override with a `K` entry in the config).
-DEFAULT_K = [
-    [1661.17234, 0.0, 540.0],
-    [0.0, 1661.17234, 960.0],
-    [0.0, 0.0, 1.0],
-]
+# Config keys that only affect steps after matching / F-RANSAC. They are left out of the match
+# cache key, so changing them reuses the cached matches (the output folder still changes).
+DOWNSTREAM_KEYS = (
+    "pose_recovery", "require_all_cameras", "camera", "K", "optimize_K",
+    "reprojection_error", "min_pnp_points", "min_triangulation_angle_deg",
+    "ba_max_iterations", "ba_relative_error_tol", "ba_absolute_error_tol",
+    "track_min_confidence", "output_dir", "max_plot_points", "depth",
+)
+
+
+# --------------------------------------------------------------------------------------
+# Dataset loaders (sfm-learned-keypoints/src/loaders)
+# --------------------------------------------------------------------------------------
+DEFAULT_LOADERS_SRC = Path(__file__).resolve().parent / "sfm-learned-keypoints" / "src"
+
+
+def import_loaders(src_dir=None):
+    """Import the dataset loader package from sfm-learned-keypoints/src (or `src_dir`)."""
+    src_dir = Path(src_dir or DEFAULT_LOADERS_SRC).expanduser().resolve()
+    if not (src_dir / "loaders" / "__init__.py").exists():
+        raise FileNotFoundError(f"Dataset loaders not found in {src_dir}")
+    if str(src_dir) not in sys.path:
+        sys.path.insert(0, str(src_dir))
+    import loaders
+    return loaders
+
+
+def load_dataset_scene(config: dict):
+    """
+    Load the scene named in the config's `dataset` section, preparing it from raw data if needed:
+
+        dataset:
+          name: eth3d            # eth3d | phototourism | aachen | squid | c3vd
+          scene: courtyard
+          condition: clean       # clean | sub50 | sweep_clean | dark_1 | blur_2 | noise_3 | lowres_1 ...
+          env: local             # local | colab | auto
+          data_root: null        # raw datasets folder (default: <project>/data locally)
+          prepared_root: null    # prepared scenes folder (default: <project>/data_prepared locally)
+          prepare: true          # prepare the scene from raw data if it is not prepared yet
+          prepare_args: {}       # e.g. {n_images: 60} for phototourism
+    """
+    ds = config["dataset"]
+    loaders = import_loaders(ds.get("loaders_src"))
+    # Relative paths are relative to project_dir, like the config's other paths.
+    paths = {k: Path(config["project_dir"]) / Path(ds[v]).expanduser()
+             for k, v in (("data_root", "data_root"), ("prepared", "prepared_root"), ("tmp", "tmp_dir"))
+             if ds.get(v)}
+    settings = loaders.configure(ds.get("env", "auto"), **paths)
+    log.info("Dataset loaders: env=%s, raw data=%s, prepared=%s",
+             settings["env"], settings["data_root"], settings["prepared"])
+    return loaders.load_scene(ds["name"], ds["scene"], ds.get("condition", "clean"),
+                              prepare=ds.get("prepare", True), **(ds.get("prepare_args") or {}))
 
 
 # --------------------------------------------------------------------------------------
@@ -235,17 +286,6 @@ def build_detector(config: dict, detector_type: str):
     raise ValueError(f"Unknown detector type: {detector_type}")
 
 
-def process_pair(i, j, p1, p2, K, backend, thresh, min_inliers):
-    """Estimate F, E, (R, t) for one pair. Runs in a worker process."""
-    fx.set_backend(backend)
-    F_ij, mask = fx.estimate_F_ransac(p1, p2, thresh=thresh)
-    if F_ij is None or mask.sum() < min_inliers:
-        return (i, j), None
-    E_ij = essential_from_fundamental(F_ij, K)
-    R_ij, t_ij, _ = recover_pose(E_ij, p1[mask], p2[mask], K)
-    return (i, j), (F_ij, E_ij, (R_ij, t_ij), mask)
-
-
 def valid_pair(pair, num_images, fallback):
     i, j = pair
     if 0 <= i < j < num_images:
@@ -254,43 +294,120 @@ def valid_pair(pair, num_images, fallback):
     return fallback
 
 
+CONFIG_HASH_REGISTRY = Path(__file__).resolve().parent / "config_hashes.tsv"
+_REGISTRY_HEADER = (
+    "# Config file -> output hash. APPEND-ONLY: never edit or delete lines.\n"
+    "# sfm.py appends a line whenever it runs a (config, hash) pair that is not listed yet.\n"
+    "# The same config can map to several hashes: editing the YAML changes the hash.\n"
+    "# Since the multi-camera / scalable-matching update, hash = outputs/<hash> (full config) and\n"
+    "# the note says 'cache <hash>' (match cache, shared by configs that differ only downstream).\n"
+    "# Columns (tab-separated): timestamp\tconfig\thash\tnote\n"
+)
+
+
+def record_config_hash(config_path, config_hash, registry: Path = CONFIG_HASH_REGISTRY, note: str = "") -> bool:
+    """Append `config -> hash` to the registry unless that pair is already listed.
+
+    The file is only ever opened in append mode, so existing lines are never changed.
+    Returns True if a line was added.
+    """
+    path = Path(config_path).resolve()
+    try:
+        name = path.relative_to(registry.parent).as_posix()
+    except ValueError:
+        name = str(path)
+    if registry.exists():
+        for line in registry.read_text(encoding="utf-8").splitlines():
+            parts = line.split("\t")
+            if not line.startswith("#") and len(parts) >= 3 and parts[1] == name and parts[2] == config_hash:
+                return False
+    is_new = not registry.exists()
+    with open(registry, "a", encoding="utf-8") as f:
+        if is_new:
+            f.write(_REGISTRY_HEADER)
+        f.write(f"{datetime.now():%Y-%m-%d %H:%M:%S}\t{name}\t{config_hash}\t{note}\n")
+    return True
+
+
+def _keypoints(pts):
+    return [cv2.KeyPoint(x=float(x), y=float(y), size=3.0) for x, y in np.asarray(pts).reshape(-1, 2)]
+
+
+def _subsample(landmarks, max_points, seed=0):
+    """At most max_points landmarks, for interactive HTML plots (the PLY keeps every point)."""
+    if not max_points or len(landmarks) <= max_points:
+        return landmarks
+    idx = np.random.default_rng(seed).choice(len(landmarks), int(max_points), replace=False)
+    return [landmarks[i] for i in sorted(idx)]
+
+
+def _center(pose):
+    R, t = pose
+    return -np.asarray(R).T @ np.asarray(t).reshape(3)
+
+
 def run(args) -> None:
     # ---------------------------------------------------------------- configuration
     config = load_config(args.config)
+    scene = None
+    if config.get("dataset"):
+        # Load (and prepare if needed) before hashing, so the cache key names the scene.
+        scene = load_dataset_scene(config)
+        config["sequence_name"] = scene.sequence_name
     seq_name = config["sequence_name"]
     detector_type = config["detector"]
     detector_section = DETECTOR_SECTIONS[detector_type]
     base_cache_dir = args.cache_dir or config.get("cache_dir", "cache")
 
-    cache_dir, config_hash = hash_config(config, base_cache_dir)
-    config["output_dir"] = config["output_dir"] / config_hash
-    os.makedirs(config["output_dir"], exist_ok=True)
-    out_dir = Path(config["output_dir"])
+    # Two hashes: the cache key covers only what the matches depend on (detector, images,
+    # pair selection, F-RANSAC), so changing K, camera grouping, pose recovery or BA settings
+    # reuses the cached matches. The output folder is keyed by the full config, so runs with
+    # different downstream settings never overwrite each other.
+    run_hash = hashlib.md5(json.dumps(config, sort_keys=True, default=str).encode()).hexdigest()
+    match_config = {k: v for k, v in config.items() if k not in DOWNSTREAM_KEYS}
+    cache_dir, match_hash = hash_config(match_config, base_cache_dir)
+    out_dir = Path(config["output_dir"]) / run_hash
+    config["output_dir"] = out_dir
+    out_dir.mkdir(parents=True, exist_ok=True)
+    (out_dir / "config.json").write_text(json.dumps(
+        {"config_file": str(Path(args.config).resolve()), "match_cache": str(cache_dir), "config": config},
+        indent=2, default=str))
 
     log_path = out_dir / f"sfm_{args.run_timestamp}.log"
     attach_log_file(log_path, args.log_buffer)
     log.info("Run started with config %s", Path(args.config).resolve())
     log.info("Log file: %s", log_path)
+    try:
+        added = record_config_hash(args.config, run_hash, note=f"cache {match_hash}")
+        log.info("Run hash %s (match cache %s) %s %s", run_hash, match_hash,
+                 "added to" if added else "already listed in", CONFIG_HASH_REGISTRY)
+    except OSError as e:  # never fail a run over the registry
+        log.warning("Could not update %s: %s", CONFIG_HASH_REGISTRY, e)
     log.info("Feature quality: %s -> %s settings: %s",
              config["feature_quality"], detector_section, config[detector_section])
 
     tracks_file_path = output_path(config, "feature_tracks", seq_name, detector_type)
     ply_file_path = output_path(config, "point_cloud", seq_name, detector_type)
-    matches_cache_name = f"matches_{detector_type}_{seq_name}.npz"
     plots = PlotSaver(out_dir)
+    max_plot_points = int(config.get("max_plot_points", 200_000))
 
     log.info("Output directory: %s", out_dir)
     log.info("Cache directory: %s", cache_dir)
-    log.info("Tracks file path: %s", tracks_file_path)
-    log.info("PLY file path: %s", ply_file_path)
-    log.info("Matches cache name: %s", matches_cache_name)
 
     # ---------------------------------------------------------------- images
-    imgs_dir = config["data_root"] / config["dataset_name"]
-    log.info("Reading sequence from %s", imgs_dir)
-    log.info("Found %d sequences", len(os.listdir(imgs_dir)))
-    image_dir = imgs_dir / seq_name / config["paths"]["image_subdirectory"]
-    images = load_images_from_sequence(image_dir, config)
+    if scene is not None:
+        image_dir = scene.image_dir
+        names, paths = list(scene.image_names), list(scene.image_paths)
+        log.info("Dataset %s / scene %s / condition %s: %d images from %s",
+                 scene.dataset, scene.scene, scene.condition, len(paths), image_dir)
+        log.info("Ground-truth poses: %s", f"{len(scene.gt_poses)} images" if scene.has_gt else "none")
+    else:
+        imgs_dir = config["data_root"] / config["dataset_name"]
+        log.info("Reading sequence from %s", imgs_dir)
+        image_dir = imgs_dir / seq_name / config["paths"]["image_subdirectory"]
+        paths = load_images_from_sequence(image_dir, config).paths
+        names = [Path(p).relative_to(image_dir).as_posix() for p in paths]
+    images = ImageSequence(paths)
     num_images = len(images)
     if num_images < 2:
         raise RuntimeError(f"Need at least 2 images, found {num_images} in {image_dir}")
@@ -300,139 +417,102 @@ def run(args) -> None:
     show_image(ax, images[sample_idx], f"Sample input image {sample_idx} ({seq_name})")
     plots.save(fig, "sample_image")
 
-    # ---------------------------------------------------------------- feature matching
-    log.info("Using detector type: %s", detector_type)
-    detector = build_detector(config, detector_type)
+    # ---------------------------------------------------------------- cameras / intrinsics
+    rig = build_camera_rig(config, names, paths, scene)
+    rig.log_summary()
 
-    kd_dict, match_dict = {}, {}
-    try:
-        kd_dict, match_dict = load_cache_optimized(matches_cache_name, cache_dir)
-        log.info("Cache found. Loaded matches for %d images using %s detector.", num_images, detector_type)
-    except Exception as e:
-        log.info("Cache not found (%s). Computing matches for %d images using %s detector...",
-                 e, num_images, detector_type)
-        combinations = [(i, j) for i in range(num_images) for j in range(i + 1, num_images)]
-        for i, j in tqdm(combinations, desc="Matching pairs"):
-            kp1, kp2, des1, des2, matches = detector.match_images(images[i], images[j])
-            kd_dict[(i, j)] = ((kp1, des1), (kp2, des2))
-            match_dict[(i, j)] = matches
+    # ---------------------------------------------------------------- pair selection + matching
+    match_cfg = dict(config.get("matching") or {})
+    is_video = bool(scene is not None and scene.info.get("single_camera"))
+    pairs = select_pairs(match_cfg, names, images, cache_dir, sequential_hint=is_video)
+    if not pairs:
+        raise RuntimeError("No image pairs were selected for matching.")
+    store = MatchStore(Path(cache_dir) / f"matches_{detector_type}_{seq_name}.h5", names)
+    if any(not store.has_matches(*p) for p in pairs):
+        log.info("Using detector type: %s", detector_type)
+        detector = build_detector(config, detector_type)
+        run_matching(detector_type, detector, images, rig.sizes, pairs, store)
+        del detector
         try:
-            save_cache_optimized(kd_dict, match_dict, matches_cache_name, cache_dir)
-        except Exception as e:
-            log.error("Error saving cache: %s", e)
-    log.info("Total matches across all image pairs: %d", sum(len(v) for v in match_dict.values()))
+            import torch
 
-    idx1, idx2 = valid_pair(tuple(args.debug_pair), num_images, (0, 1))
-    kp_a, kp_b = kd_dict[(idx1, idx2)][0][0], kd_dict[(idx1, idx2)][1][0]
-    log.info("Debug pair (%d, %d): %d / %d keypoints, %d matches",
-             idx1, idx2, len(kp_a), len(kp_b), len(match_dict[(idx1, idx2)]))
-
-    fig, ax = plt.subplots(figsize=(10, 10))
-    show_image(ax, draw_keypoints_on_image(images[idx1], kp_a, color=(255, 0, 0)),
-               f"{detector_type} keypoints on image {idx1} (pair {idx1}-{idx2}, {len(kp_a)} keypoints)")
-    plots.save(fig, f"keypoints_img{idx1}")
-
-    draw_matches(images[idx1], kp_a, images[idx2], kp_b, match_dict[(idx1, idx2)], showKeypoints=True,
-                 title=f"Raw {detector_type} matches: image {idx1} (left) vs image {idx2} (right)",
-                 save_path=plots.path(f"raw_matches_{idx1}_{idx2}"), show=False)
-
-    keypoint_count_matrix = np.zeros((num_images, num_images), dtype=float)
-    for (i, j), matches in match_dict.items():
-        if i < num_images and j < num_images:
-            keypoint_count_matrix[i, j] = keypoint_count_matrix[j, i] = np.log10(len(matches) + 1)
-    plot_matrix_and_histogram(
-        keypoint_count_matrix,
-        title="Raw Match Count Matrix",
-        scale_label="log10(Match Count + 1)",
-        xlabel="Image Index (Column)",
-        ylabel="Image Index (Row)",
-        save_path=plots.path("raw_match_count_matrix"),
-        show=False,
-    )
-
-    # ---------------------------------------------------------------- F / E estimation
-    K = np.array(config.get("K", DEFAULT_K), dtype=float)
-    log.info("K =\n%s", K)
+            torch.cuda.empty_cache()
+        except Exception:
+            pass
+    else:
+        log.info("All %d pairs found in the match cache %s", len(pairs), store.path)
 
     backend = args.backend
     fx.set_backend(backend)
-    F_dict, E_dict, pose_dict, inlier_dict = {}, {}, {}, {}
     min_inliers = config.get("min_F_inliers", 10)
     f_thresh = config.get("F_ransac_threshold", 3.0)
-    # jax already vectorizes over hypotheses, so don't also fan out to many processes
-    n_jobs = -1 if backend == "numpy" else 1
-    fe_cache_name = f"F_E_pose_inliers_{detector_type}_{seq_name}.npz"
+    verify_pairs(store, pairs, backend, f_thresh, min_inliers, batch=int(match_cfg.get("verify_batch", 512)))
 
-    try:
-        F_dict, E_dict, pose_dict, inlier_dict = load_cache_EFmatrix(fe_cache_name, cache_dir)
-    except Exception as e:
-        log.info("Failed to load cached F/E matrices and poses (%s). Computing (%s, n_jobs=%d)...",
-                 e, backend, n_jobs)
-        pairs = sorted(match_dict.keys())
-        jobs = (
-            delayed(process_pair)(i, j, *get_pair_points(i, j, kd_dict, match_dict),
-                                  K, backend, f_thresh, min_inliers)
-            for (i, j) in pairs
-        )
-        results = Parallel(n_jobs=n_jobs, return_as="generator")(jobs)
-        for key, out in tqdm(results, total=len(pairs), desc="F/E estimation"):
-            if out is None:
-                continue
-            F_dict[key], E_dict[key], pose_dict[key], inlier_dict[key] = out  # pose: x_j = R x_i + t
-        save_cache_EFmatrix(F_dict, E_dict, pose_dict, inlier_dict, fe_cache_name, cache_dir)
+    raw_counts = {p: store.num_matches(*p) for p in pairs}
+    inlier_counts = {p: store.num_inliers(*p) for p in pairs}
+    n_verified = sum(1 for v in inlier_counts.values() if v > 0)
+    log.info("Raw matches: %d over %d pairs; %d pairs pass F verification with %d inliers",
+             sum(raw_counts.values()), len(pairs), n_verified, sum(inlier_counts.values()))
 
-    log.info("%d / %d pairs have a valid F/E", len(F_dict), len(match_dict))
+    # ---------------------------------------------------------------- matching debug plots
+    pair_set = set(pairs)
+    dbg = valid_pair(tuple(args.debug_pair), num_images, (0, 1))
+    if dbg not in pair_set or raw_counts.get(dbg, 0) == 0:
+        dbg = max(raw_counts, key=raw_counts.get)
+        log.info("Debug pair %s was not matched; using the pair with most matches %s instead.",
+                 tuple(args.debug_pair), dbg)
+    idx1, idx2 = dbg
+    p_a, p_b, _ = store.get_matches(idx1, idx2)
+    kp_img = store.get_features(idx1)[0] if store.has_features(idx1) else p_a
+    log.info("Debug pair (%d, %d): %d keypoints on image %d, %d matches", idx1, idx2, len(kp_img), idx1, len(p_a))
+    fig, ax = plt.subplots(figsize=(10, 10))
+    show_image(ax, draw_keypoints_on_image(images[idx1], _keypoints(kp_img), color=(255, 0, 0)),
+               f"{detector_type} keypoints on image {idx1} ({len(kp_img)} keypoints)")
+    plots.save(fig, f"keypoints_img{idx1}")
+    draw_matches(images[idx1], _keypoints(p_a), images[idx2], _keypoints(p_b),
+                 [cv2.DMatch(k, k, 0.0) for k in range(len(p_a))], showKeypoints=True,
+                 title=f"Raw {detector_type} matches: image {idx1} (left) vs image {idx2} (right)",
+                 save_path=plots.path(f"raw_matches_{idx1}_{idx2}"), show=False)
 
-    inlier_matrix = np.zeros((num_images, num_images))
-    for (i, j), m in inlier_dict.items():
-        if i < num_images and j < num_images:
-            inlier_matrix[i, j] = inlier_matrix[j, i] = np.log10(m.sum() + 1)
-    plot_matrix_and_histogram(inlier_matrix, "F-RANSAC Inlier Count Matrix", "log10(Inlier Count + 1)",
-                              "Image Index (Column)", "Image Index (Row)",
-                              save_path=plots.path("F_inlier_count_matrix"), show=False)
-
-    for k, matches in match_dict.items():
-        mask = inlier_dict.get(k)
-        if mask is None or mask.shape[0] != len(matches):
-            log.warning("Inlier mask length %s does not match number of matches %d for pair %s.",
-                        mask.shape[0] if mask is not None else "N/A", len(matches), k)
-
-    removed_matches = 0
-    verified_match_dict = {}
-    for k, matches in match_dict.items():
-        mask = inlier_dict.get(k)
-        good = [m for i, m in enumerate(matches) if mask is not None and mask[i]]
-        removed_matches += len(matches) - len(good)
-        verified_match_dict[k] = good
-    match_dict = verified_match_dict
-    total_matches = sum(len(v) for v in match_dict.values())
-    log.info("Removed %d matches that were not inliers according to F estimation.", removed_matches)
-    log.info("Remaining matches: %d / %d", total_matches, total_matches + removed_matches)
+    for counts, title, label, name in (
+            (raw_counts, "Raw Match Count Matrix (unmatched pairs = 0)", "log10(Match Count + 1)", "raw_match_count_matrix"),
+            (inlier_counts, "F-RANSAC Inlier Count Matrix", "log10(Inlier Count + 1)", "F_inlier_count_matrix")):
+        mat = np.zeros((num_images, num_images), dtype=np.float32)
+        for (i, j), c in counts.items():
+            mat[i, j] = mat[j, i] = np.log10(c + 1)
+        plot_matrix_and_histogram(mat, title=title, scale_label=label, xlabel="Image Index (Column)",
+                                  ylabel="Image Index (Row)", save_path=plots.path(name), show=False)
 
     # ---------------------------------------------------------------- single-pair sanity check vs OpenCV
     try:
         c1, c2 = valid_pair(tuple(args.check_pair), num_images, (0, 1))
-        pts1, pts2 = get_pair_points(c1, c2, kd_dict, match_dict)
+        if store.get_verified(c1, c2) is None:
+            c1, c2 = max(inlier_counts, key=inlier_counts.get)
+        pts1, pts2, _ = store.get_matches(c1, c2)
+        pts1, pts2 = np.float64(pts1), np.float64(pts2)
+        K1, K2 = rig.K(c1), rig.K(c2)
         F, inliers = estimate_F_ransac(pts1, pts2, thresh=1.0)
-        E = essential_from_fundamental(F, K)
-        R, t, n_front = recover_pose(E, pts1[inliers], pts2[inliers], K)
+        E = essential_from_fundamental(F, K1, K2)
+        R, t, n_front = recover_pose(E, pts1[inliers], pts2[inliers], K1, K2)
 
-        log.info("Sanity check pair (%d, %d): matches: %d, F inliers: %d", c1, c2, len(pts1), inliers.sum())
-        log.info("F =\n%s", F)
+        log.info("Sanity check pair (%d, %d): matches: %d, F inliers (1 px): %d", c1, c2, len(pts1), inliers.sum())
         log.info("rank(F) = %d  det(F) = %g", np.linalg.matrix_rank(F, tol=1e-8), np.linalg.det(F))
-        log.info("E =\n%s", E)
         log.info("E singular values: %s", np.linalg.svd(E)[1])
         log.info("R =\n%s\nt = %s\n%d/%d points in front of both cameras", R, t, n_front, inliers.sum())
         log.info("median Sampson error (inliers) [px]: %.4f",
                  np.median(epipolar_error_px(F, pts1[inliers], pts2[inliers])))
 
         F_cv, mask_cv = cv2.findFundamentalMat(pts1, pts2, cv2.FM_RANSAC, 1.0, 0.999)
-        E_cv, mask_E = cv2.findEssentialMat(pts1, pts2, K, cv2.RANSAC, 0.999, 1.0)
-        _, R_cv, t_cv, _ = cv2.recoverPose(E_cv, pts1, pts2, K, mask=mask_E)
+        # Normalized coordinates, so the check also works for two different cameras.
+        n1 = cv2.undistortPoints(pts1.reshape(-1, 1, 2), K1, None)
+        n2 = cv2.undistortPoints(pts2.reshape(-1, 1, 2), K2, None)
+        f_mean = 0.25 * (K1[0, 0] + K1[1, 1] + K2[0, 0] + K2[1, 1])
+        E_cv, mask_E = cv2.findEssentialMat(n1, n2, np.eye(3), cv2.RANSAC, 0.999, 1.0 / f_mean)
+        _, R_cv, t_cv, _ = cv2.recoverPose(E_cv[:3], n1, n2, np.eye(3), mask=mask_E)
         log.info("--- vs OpenCV ---")
         log.info("F inliers (ours / cv2): %d / %d", inliers.sum(), int(mask_cv.sum()))
         log.info("median Sampson error of cv2 F on our inliers [px]: %.4f",
-                 np.median(epipolar_error_px(F_cv, pts1[inliers], pts2[inliers])))
+                 np.median(epipolar_error_px(F_cv[:3], pts1[inliers], pts2[inliers])))
         log.info("rotation difference [deg]: %.4f", rot_angle_deg(R, R_cv))
         log.info("translation direction angle [deg]: %.4f",
                  np.degrees(np.arccos(np.clip(abs(t @ t_cv.ravel()), 0, 1))))
@@ -446,32 +526,29 @@ def run(args) -> None:
     except Exception as e:
         log.exception("Single-pair sanity check failed: %s", e)
 
-    # ---------------------------------------------------------------- visibility graph
+    # ---------------------------------------------------------------- relative poses, view graph, tracks
+    # E and (R, t) depend on K, so they are computed here from the cached F and inliers.
     view_graph = nx.DiGraph()
-    for (i, j), (R_ij, t_ij) in pose_dict.items():
-        w = inlier_dict[(i, j)].sum()
+    view_graph.add_nodes_from(range(num_images))
+    tracker = PointTracker()
+    for i, j, p_i, p_j, sc, F_ij in tqdm(verified_pairs(store, pairs), total=n_verified,
+                                         desc="Relative poses + tracks"):
+        Ki, Kj = rig.K(i), rig.K(j)
+        E_ij = essential_from_fundamental(F_ij, Ki, Kj)
+        R_ij, t_ij, _ = recover_pose(E_ij, np.float64(p_i), np.float64(p_j), Ki, Kj)   # x_j = R x_i + t
+        w = len(p_i)
         view_graph.add_edge(i, j, R=R_ij, t=t_ij, weight=w)
         view_graph.add_edge(j, i, R=R_ij.T, t=-R_ij.T @ t_ij, weight=w)  # reverse edge
-    log.info("Visibility graph: %d nodes, %d directed edges",
-             view_graph.number_of_nodes(), view_graph.number_of_edges())
-
-    # ---------------------------------------------------------------- tracks / landmarks
-    tracker = PointTracker()
-    for (a, b) in tqdm(list(itertools.combinations(range(num_images), 2)), desc="Adding matches to tracker"):
-        kp1, kp2 = kd_dict[(a, b)][0][0], kd_dict[(a, b)][1][0]
-        good_matches = match_dict[(a, b)]
-        points1 = np.asarray([kp.pt for kp in kp1], dtype=np.float32)
-        points2 = np.asarray([kp.pt for kp in kp2], dtype=np.float32)
-        tracker.add_matches(
-            a, b,
-            [points1[m.queryIdx] for m in good_matches],
-            [points2[m.trainIdx] for m in good_matches],
-            confidence_list=[1 for _ in good_matches],
-        )
-    log.info("Total matches across all image pairs: %d", total_matches)
+        tracker.add_matches(i, j, p_i, p_j, sc)
+    store.close()
+    log.info("Visibility graph: %d nodes, %d directed edges, %d isolated images",
+             view_graph.number_of_nodes(), view_graph.number_of_edges(),
+             sum(1 for v in view_graph.nodes if view_graph.degree(v) == 0))
 
     tracks, track_freq = tracker.build_tracks(min_confidence=config["track_min_confidence"])
-    log.info("Built %d feature tracks with frequencies: %s", len(tracks), dict(sorted(track_freq.items())))
+    log.info("Built %d feature tracks from %d verified matches; lengths: %s",
+             len(tracks), tracker.num_matches(), dict(sorted(track_freq.items())))
+    del tracker
     save_tracks(tracks, tracks_file_path)
     log.info("Saved feature tracks to %s", tracks_file_path)
 
@@ -483,19 +560,16 @@ def run(args) -> None:
     ax.set_title(f"Feature Track Length Distribution ({len(tracks)} tracks)")
     plots.save(fig, "track_length_histogram")
 
-    total_obs = sum(track_len * n for track_len, n in track_freq.items())
-    log.info("Total observations: %d", total_obs)
-    log.info("Total matches in tracker: %d", sum(len(kps) for kps in tracker.matches.values()))
-
     landmarks = []
     for track in tracks:
         if len(track) >= 2:
             lm = Tiepoint()
             lm.id = len(landmarks)
-            for img_id, kp_id in track.items():
-                lm.keypoints[img_id] = kp_id
+            lm.keypoints.update(track)
             landmarks.append(lm)
-    log.info("Built %d landmarks from %d feature tracks.", len(landmarks), len(tracks))
+    del tracks
+    log.info("Built %d landmarks; total observations %d", len(landmarks),
+             sum(k * v for k, v in track_freq.items()))
     landmarks = assign_landmark_colors(landmarks, images)
 
     # ---------------------------------------------------------------- global pose recovery
@@ -503,150 +577,145 @@ def run(args) -> None:
     min_pnp_points = config.get("min_pnp_points", 6)
     min_tri_angle = config.get("min_triangulation_angle_deg", 1.0)
 
-    max_registrations, root, max_result = 0, -1, None
-    for i in range(num_images):
-        try:
-            result = recover_global_poses(
-                view_graph, K, landmarks, root=i,
-                reprojection_error=reproj_limit,
-                min_pnp_points=min_pnp_points,
-                min_triangulation_angle_deg=min_tri_angle,
-            )
-            max_registrations = max(max_registrations, len(result["poses"]))
-            if len(result["poses"]) == max_registrations:
-                root, max_result = i, result
-            log.info("Recovered poses with root %d: %d cameras registered.", i, len(result["poses"]))
-            if max_registrations == num_images:
-                log.info("All cameras registered successfully with root %d.", i)
-                break
-        except Exception as e:
-            log.warning("Failed to recover poses with root %d: %s", i, e)
-    if root == -1 or max_registrations != num_images:
-        raise RuntimeError("Failed to recover poses with any root. Please check the input data and parameters.")
-    log.info("Using root %d: %d cameras registered.", root, max_registrations)
-
+    # Seed-pair selection, retries and optional local/global BA: see `pose_recovery` in the config.
+    pose_opts = dict(config.get("pose_recovery") or {})
+    max_result = recover_global_poses(
+        view_graph, rig.K_per_image(), landmarks,
+        reprojection_error=reproj_limit,
+        min_pnp_points=min_pnp_points,
+        min_triangulation_angle_deg=min_tri_angle,
+        camera_of=rig.camera_of_dict(),
+        K_sigmas=rig.prior_sigmas(),
+        refine_K_in_global_ba=rig.refine_in_global_ba,
+        **pose_opts,
+    )
+    if rig.refine_in_global_ba:
+        for gi, g in enumerate(rig.groups):
+            rig.set_K(gi, max_result["K"][g.images[0]])
+    root, seed_b = max_result["seed"]  # root = gauge camera (identity pose), fixed in the final BA
     poses = max_result["poses"]
-    filtered = []
+    if len(poses) < num_images:
+        msg = f"Registered {len(poses)}/{num_images} cameras"
+        if config.get("require_all_cameras", False):
+            raise RuntimeError(msg + f"; unposed: {max_result['unposed']} (require_all_cameras is set)")
+        log.warning("%s. Continuing with the registered cameras only.", msg)
+    log.info("Seed pair %s: %d cameras registered.", max_result["seed"], len(poses))
+
+    # Keep triangulated landmarks, and only their observations in posed cameras within the limit.
+    K_img = rig.K_per_image()
+    kept, deleted_obs = [], 0
     for lm in landmarks:
-        if lm.id in max_result["points"]:
-            lm.position = max_result["points"][lm.id]
-            filtered.append(lm)
-    landmarks = filtered
-
-    clean = copy.deepcopy(landmarks)
-    deleted_obs = 0
-    for lm in clean:
+        pos = max_result["points"].get(lm.id)
+        if pos is None:
+            continue
+        lm.position = np.asarray(pos, dtype=float)
         for cam, uv in list(lm.keypoints.items()):
-            if lm.position is None:
+            e = (_reprojection_errors(K_img[cam], poses[cam], lm.position[None], np.asarray(uv, float)[None])[0]
+                 if cam in poses else np.inf)
+            if not e < reproj_limit:  # also catches inf (behind camera / unposed)
                 del lm.keypoints[cam]
                 deleted_obs += 1
-                continue
-            e = _reprojection_errors(K, poses[cam], np.asarray(lm.position)[None], np.asarray(uv, float)[None])[0]
-            if not e < reproj_limit:  # also catches inf (behind camera)
-                del lm.keypoints[cam]
-                deleted_obs += 1
-    clean = [lm for lm in clean if len(lm.keypoints) >= 2]
-    log.info("Cleaned landmarks: %d / %d remain after removing outliers.", len(clean), len(landmarks))
-    log.info("Deleted %d landmark observations due to high reprojection error.", deleted_obs)
-    landmarks = clean
+        if len(lm.keypoints) >= 2:
+            kept.append(lm)
+    log.info("Cleaned landmarks: %d / %d triangulated remain; deleted %d observations "
+             "(unposed camera or reprojection error over %.1f px).",
+             len(kept), len(max_result["points"]), deleted_obs, reproj_limit)
+    landmarks = kept
 
-    plot_reprojection_errors(landmarks, poses, K, title="Before bundle adjustment",
+    plot_reprojection_errors(landmarks, poses, K_img, title="Before bundle adjustment",
                              save_path=plots.path("reprojection_errors_before_BA"), show=False)
-    plot_point_cloud(landmarks, title=f"Point Cloud Before Bundle Adjustment ({len(landmarks)} points)",
+    plot_point_cloud(_subsample(landmarks, max_plot_points),
+                     title=f"Point Cloud Before Bundle Adjustment ({len(landmarks)} points)",
                      save_path=plots.path("point_cloud_before_BA", "html"), show=False)
 
-    # ---------------------------------------------------------------- GTSAM bundle adjustment
-    calib_key = gtsam.symbol("K", 0)
-    if config.get("optimize_K", False):
-        calib_sigmas = [150, 150, 1e-1, 10, 10]  # fx, fy, cx, cy, s
-        ba_graph, initial_estimate = build_gtsam_graph_for_calibration(landmarks, poses, K, root, calib_sigmas)
-    else:
-        ba_graph, initial_estimate = build_gtsam_graph_precalibrated(landmarks, poses, K, root)
+    # ---------------------------------------------------------------- final bundle adjustment (GTSAM)
+    from incremental_ba import bundle_adjust
 
-    new_graph, new_initial_estimate, behind_by_camera = filter_graph(
-        ba_graph, initial_estimate,
-        calib_prior_noise=gtsam.noiseModel.Isotropic.Sigma(5, 1e-6),
-        first_camera_prior=root,
+    points = {lm.id: lm.position for lm in landmarks}
+    obs, lm_obs = {}, {}
+    for lm in landmarks:
+        for cam, uv in lm.keypoints.items():
+            obs.setdefault(cam, {})[lm.id] = np.asarray(uv, dtype=float)
+            lm_obs.setdefault(lm.id, []).append(cam)
+    log.info("Final bundle adjustment: %d cameras, %d points, K %s (%d group(s))", len(poses), len(points),
+             "refined" if rig.optimize else "fixed", len(rig.groups))
+    ba = bundle_adjust(
+        K_img, poses, points, obs,
+        variable_cams=[c for c in poses if c != root], fixed_cams=[root],
+        range_pair=(root, seed_b) if seed_b in poses else None,   # pins the scale
+        max_iterations=config.get("ba_max_iterations", 100),
+        relative_tol=config.get("ba_relative_error_tol", 1e-8),
+        absolute_tol=config.get("ba_absolute_error_tol", 1e-8),
+        max_obs_error=reproj_limit,
+        huber_k=pose_opts.get("ba_huber", 1.345),
+        label="Final bundle adjustment",
+        lm_obs=lm_obs,
+        optimize_K=rig.optimize,
+        camera_of=rig.camera_of_dict(),
+        K_sigmas=rig.prior_sigmas(),
     )
-    log.info("Filtered graph size: %d factors (out of %d)", new_graph.size(), ba_graph.size())
-    log.info("New initial estimate size: %d values (out of %d)", new_initial_estimate.size(), initial_estimate.size())
-    log.info("Behind by camera: %s", dict(behind_by_camera))
+    new_poses = dict(poses)
+    pose_displacements, landmark_displacements = [], []
+    ba_stats = None
+    if ba is None:
+        log.warning("Final bundle adjustment did not improve the reconstruction; keeping the pre-BA estimate.")
+    else:
+        ba_poses, ba_points, ba_stats = ba
+        for c, p in ba_poses.items():
+            pose_displacements.append(float(np.linalg.norm(_center(p) - _center(poses[c]))))
+            new_poses[c] = p
+        for lm in landmarks:
+            if lm.id in ba_points:
+                landmark_displacements.append(float(np.linalg.norm(ba_points[lm.id] - lm.position)))
+                lm.position = ba_points[lm.id]
+        for gi, Kg in (ba_stats.get("K") or {}).items():
+            rig.set_K(gi, Kg)
+        log.info("Error %.6g -> %.6g in %d iterations (%.2f%% reduction)", ba_stats["initial_error"],
+                 ba_stats["final_error"], ba_stats["iterations"],
+                 100.0 * (ba_stats["initial_error"] - ba_stats["final_error"]) / max(ba_stats["initial_error"], 1e-12))
+        log.info("Average camera-centre displacement = %.4f, average landmark displacement = %.4f",
+                 np.mean(pose_displacements) if pose_displacements else 0.0,
+                 np.mean(landmark_displacements) if landmark_displacements else 0.0)
+    for g in rig.groups:
+        if not np.allclose(g.K, g.K_initial):
+            log.info("Camera %s: K initial\n%s\nrefined\n%s", g.name, g.K_initial, g.K)
+    K_img = rig.K_per_image()
 
-    params = gtsam.LevenbergMarquardtParams()
-    params.setVerbosity("Verbose")
-    params.setMaxIterations(config.get("ba_max_iterations", 100))
-    params.setRelativeErrorTol(config.get("ba_relative_error_tol", 1e-8))
-    params.setAbsoluteErrorTol(config.get("ba_absolute_error_tol", 1e-8))
-    optimizer = gtsam.LevenbergMarquardtOptimizer(new_graph, new_initial_estimate, params)
-
-    log.info("Starting optimization...")
-    with capture_native_stdout(logging.getLogger("sfm.gtsam")):
-        result = optimizer.optimize()
-
-    initial_error = ba_graph.error(initial_estimate)
-    final_error = ba_graph.error(result)
-    log.info("Initial error: %g", initial_error)
-    log.info("Final error: %g", final_error)
-    log.info("Ran for %d iterations", optimizer.iterations())
-    log.info("Error reduction: %.5f%%", (initial_error - final_error) / initial_error * 100)
-
-    new_poses = poses.copy()
-    pose_displacements = []
-    for i in range(num_images):
-        key = gtsam.symbol("x", i)
-        if result.exists(key):
-            gtsam_pose = result.atPose3(key)
-            Rcw = gtsam_pose.rotation().matrix()  # cam -> world
-            C = gtsam_pose.translation()  # camera center in world
-            new_poses[i] = (Rcw.T, -Rcw.T @ C)  # world -> cam
-            pose_displacements.append(np.linalg.norm(poses[i][1] - C))
-        else:
-            log.warning("Pose for camera %d not found in optimized result. Using original pose.", i)
-
-    new_landmarks = copy.deepcopy(landmarks)
-    landmark_displacements = []
-    for i, lm in enumerate(landmarks):
-        key = gtsam.symbol("l", i)
-        if result.exists(key):
-            new_landmarks[i].position = result.atPoint3(key)
-            landmark_displacements.append(np.linalg.norm(lm.position - new_landmarks[i].position))
-        else:
-            log.warning("Landmark %d not found in optimized result. Using original position.", i)
-
-    calib = result.atCal3_S2(calib_key)
-    new_K = np.array([
-        [calib.fx(), calib.skew(), calib.px()],
-        [0, calib.fy(), calib.py()],
-        [0, 0, 1],
-    ])
-    log.info("Initial K =\n%s", K)
-    log.info("Updated K =\n%s", new_K)
-    log.info("Average pose displacement = %.3f", np.mean(pose_displacements))
-    log.info("Average landmark displacement = %.3f", np.mean(landmark_displacements))
-
-    fig, ax = plt.subplots(figsize=(8, 5))
-    ax.hist(pose_displacements, bins=30)
-    ax.set_title(f"Camera Pose Displacement After Bundle Adjustment ({len(pose_displacements)} cameras)")
-    ax.set_xlabel("Displacement (world units)")
-    ax.set_ylabel("Number of Cameras")
-    plots.save(fig, "pose_displacement_histogram")
-
-    fig, ax = plt.subplots(figsize=(8, 5))
-    ax.hist(landmark_displacements, bins=30)
-    ax.set_yscale("log")
-    ax.set_title(f"Landmark Displacement After Bundle Adjustment ({len(landmark_displacements)} landmarks)")
-    ax.set_xlabel("Displacement (world units)")
-    ax.set_ylabel("Number of Landmarks (log scale)")
-    plots.save(fig, "landmark_displacement_histogram")
+    if pose_displacements:
+        fig, ax = plt.subplots(figsize=(8, 5))
+        ax.hist(pose_displacements, bins=30)
+        ax.set_title(f"Camera-Centre Displacement After Bundle Adjustment ({len(pose_displacements)} cameras)")
+        ax.set_xlabel("Displacement (world units)")
+        ax.set_ylabel("Number of Cameras")
+        plots.save(fig, "pose_displacement_histogram")
+    if landmark_displacements:
+        fig, ax = plt.subplots(figsize=(8, 5))
+        ax.hist(landmark_displacements, bins=30)
+        ax.set_yscale("log")
+        ax.set_title(f"Landmark Displacement After Bundle Adjustment ({len(landmark_displacements)} landmarks)")
+        ax.set_xlabel("Displacement (world units)")
+        ax.set_ylabel("Number of Landmarks (log scale)")
+        plots.save(fig, "landmark_displacement_histogram")
 
     # ---------------------------------------------------------------- outputs
-    save_ply_point_cloud(new_landmarks, ply_file_path)
-    log.info("Saved point cloud to %s", ply_file_path)
-    plot_point_cloud(new_landmarks, title=f"Point Cloud After Bundle Adjustment ({len(new_landmarks)} points)",
+    save_ply_point_cloud(landmarks, ply_file_path)
+    log.info("Saved point cloud (%d points) to %s", len(landmarks), ply_file_path)
+    save_reconstruction(
+        out_dir, seq_name, detector_type, rig, paths, new_poses, landmarks,
+        gt_poses=scene.gt_poses if scene is not None and scene.has_gt else None,
+        gt_K=scene.K_per_image if scene is not None else None,
+        extra={"seed": [int(root), int(seed_b)], "unposed": [names[c] for c in max_result["unposed"]],
+               "num_pairs_matched": len(pairs), "num_pairs_verified": n_verified,
+               "match_cache": str(cache_dir), "run_hash": run_hash,
+               "final_ba": {k: v for k, v in (ba_stats or {}).items() if k != "K"}},
+    )
+    plot_point_cloud(_subsample(landmarks, max_plot_points),
+                     title=f"Point Cloud After Bundle Adjustment ({len(landmarks)} points)",
                      save_path=plots.path("point_cloud_after_BA", "html"), show=False)
-    plot_cameras_and_points(new_landmarks, new_poses, title="Cameras and Tiepoints After Bundle Adjustment",
+    plot_cameras_and_points(_subsample(landmarks, max_plot_points), new_poses,
+                            title="Cameras and Tiepoints After Bundle Adjustment",
                             save_path=plots.path("cameras_and_points_after_BA", "html"), show=False)
-    plot_reprojection_errors(new_landmarks, new_poses, new_K, title="After bundle adjustment",
+    plot_reprojection_errors(landmarks, new_poses, K_img, title="After bundle adjustment",
                              save_path=plots.path("reprojection_errors_after_BA"), show=False)
 
     log.info("Run finished. Outputs in %s", out_dir)
@@ -659,7 +728,8 @@ def parse_args(argv=None):
                    help="Base cache directory (default: `cache_dir` in config, else ./cache).")
     p.add_argument("--backend", choices=["numpy", "jax"], default="jax", help="Backend for F-matrix RANSAC.")
     p.add_argument("--debug-pair", type=int, nargs=2, default=[11, 16], metavar=("I", "J"),
-                   help="Image pair used for keypoint / raw-match debug plots.")
+                   help="Image pair used for keypoint / raw-match debug plots (falls back to the "
+                        "best-matched pair if this pair was not matched).")
     p.add_argument("--check-pair", type=int, nargs=2, default=[1, 2], metavar=("I", "J"),
                    help="Image pair used for the F/E sanity check against OpenCV and the epipolar plot.")
     p.add_argument("--log-level", default="INFO", choices=["DEBUG", "INFO", "WARNING", "ERROR"])

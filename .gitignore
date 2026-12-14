@@ -4,3 +4,19 @@
 **/cache/*
 **/outputs/*
 **/data/*
+**/data_prepared/*
+
+**/logs/*
+**/report/*
+**/sfm_eval/*
+**/.vscode/*
+**/results/*
+*.tsv
+*.onnx
+*.log
+
+# Working notes
+plan.md
+progress.md
+summary.md
+evaluation.md

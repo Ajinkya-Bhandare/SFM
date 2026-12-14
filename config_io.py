@@ -26,8 +26,12 @@ def load_config(config_path: str | Path) -> dict:
     if missing_sections:
         raise ValueError(f"Missing configuration sections: {', '.join(missing_sections)}")
 
-    config_dir = config_path.parent.parent
+    # Relative paths in a config are relative to the project folder (where this file is), so configs
+    # can live in subfolders such as config/eth3d/ without changing where outputs go.
+    config_dir = Path(__file__).resolve().parent
     for key in ("project_dir", "data_root", "output_dir"):
+        if key == "data_root" and config.get(key) is None:   # not needed with a `dataset` section
+            continue
         path = Path(config[key]).expanduser()
         config[key] = path if path.is_absolute() else config_dir / path
     config["output_dir"].mkdir(parents=True, exist_ok=True)
@@ -113,8 +117,10 @@ def load_images_from_sequence(image_dir: str | Path, config: dict, cache_size: i
     image_dir = Path(image_dir)
     extensions = {extension.lower() for extension in config["images"]["extensions"]}
     excluded = config["images"].get("exclude_patterns", [])
+    # images.recursive: true also reads sub-folders (e.g. cam0/, cam1/ of a multi-camera rig).
+    walk = image_dir.rglob("*") if config["images"].get("recursive", False) else image_dir.iterdir()
     image_paths = sorted(
-        path for path in image_dir.iterdir()
+        path for path in walk
         if path.is_file()
         and path.suffix.lower() in extensions
         and not any(path.match(pattern) for pattern in excluded)

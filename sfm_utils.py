@@ -63,7 +63,8 @@ def save_ply_point_cloud(landmarks: list[Tiepoint], output_path: str | Path) -> 
     """Save an XYZ point cloud with RGB colors in ASCII PLY format."""
 
     points = [l.position for l in landmarks]
-    colors_rgb = [l.color for l in landmarks]
+    # Landmark colours are averaged from OpenCV (BGR) images, so flip them to RGB for the PLY.
+    colors_rgb = [tuple(l.color)[::-1] for l in landmarks]
 
     points = np.asarray(points, dtype=float)
     colors_rgb = np.array(colors_rgb, dtype=np.uint8)

@@ -11,7 +11,7 @@ import numpy as np
 
 import prepared_data as pdx
 from loader_common import (DatasetLoader, IMAGE_EXTS, download, extract, list_images,
-                           select_cluster, write_colmap_text)
+                           select_cluster, tmp_dir, write_colmap_text)
 
 # ====================================================================== ETH3D
 class ETH3DLoader(DatasetLoader):
@@ -21,23 +21,35 @@ class ETH3DLoader(DatasetLoader):
               "pipes", "playground", "relief", "relief_2", "terrace", "terrains"]
     URL = "https://www.eth3d.net/data/{scene}_dslr_undistorted.7z"
 
+    # Folder made by extracting the all-scenes archive multi_view_training_dslr_undistorted.7z
+    ALL_SCENES = "multi_view_training_dslr_undistorted"
+
     def _source(self, scene):
-        # 1. An extracted scene folder already in Drive (either eth3d/<scene>/ or eth3d/<scene>/<scene>/).
-        for folder in [self.raw_dir() / scene, self.raw_dir() / scene / scene]:
-            if (folder / "dslr_calibration_undistorted").exists():
-                return folder
-        # 2. The archive in Drive (downloaded now if missing), extracted to local disk.
-        archive = self.raw_dir() / f"{scene}_dslr_undistorted.7z"
-        download(self.URL.format(scene=scene), archive)
-        work = extract(archive, Path("/content/tmp_eth3d"))
+        # 1. An extracted scene folder: eth3d/<scene>/, eth3d/<scene>/<scene>/,
+        #    or eth3d/multi_view_training_dslr_undistorted/<scene>/.
+        for raw in self.raw_dirs():
+            for folder in [raw / scene, raw / scene / scene, raw / self.ALL_SCENES / scene]:
+                if (folder / "dslr_calibration_undistorted").exists():
+                    return folder
+        # 2. An archive (the scene's own, downloaded now if missing, or the all-scenes one),
+        #    extracted to scratch space.
+        work = tmp_dir("eth3d")
+        archive = self.find_raw(f"{scene}_dslr_undistorted.7z") or self.find_raw(f"{self.ALL_SCENES}.7z")
+        if archive is None:
+            archive = download(self.URL.format(scene=scene), self.raw_dir() / f"{scene}_dslr_undistorted.7z")
+        extract(archive, work)
         return work / scene
 
     def prepare(self, scene):
         if self.is_prepared(scene):
             print(f"eth3d/{scene} is already prepared"); return
         src = self._source(scene)
-        n = pdx.import_scene(self.name, scene, src / "images",
-                             gt_dir=src / "dslr_calibration_undistorted",
-                             source=self.URL.format(scene=scene), single_camera=True)
-        shutil.rmtree("/content/tmp_eth3d", ignore_errors=True)
-        print(f"Prepared eth3d/{scene}: {n} images with ground-truth poses")
+        gt_dir = src / "dslr_calibration_undistorted"
+        # Some scenes list several cameras (slightly different calibrations and image sizes),
+        # so they are only marked single-camera when there is exactly one.
+        n_cams = len(pdx.read_colmap_cameras_txt(gt_dir / "cameras.txt"))
+        n = pdx.import_scene(self.name, scene, src / "images", gt_dir=gt_dir,
+                             source=self.URL.format(scene=scene), single_camera=n_cams == 1,
+                             notes=f"{n_cams} camera(s) in the calibration")
+        shutil.rmtree(tmp_dir("eth3d"), ignore_errors=True)
+        print(f"Prepared eth3d/{scene}: {n} images with ground-truth poses ({n_cams} camera(s))")

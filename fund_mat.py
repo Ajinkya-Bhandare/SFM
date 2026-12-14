@@ -43,11 +43,12 @@ def triangulate_linear(P1, P2, x1, x2):
     return X[:, :3] / X[:, 3:4]
 
 
-def recover_pose(E, pts1, pts2, K):
-    """Pick the (R, t) candidate with the most points in front of both cameras (cheirality)."""
-    Kinv = np.linalg.inv(K)
-    n1 = (Kinv @ np.hstack([pts1, np.ones((len(pts1), 1))]).T).T[:, :2]
-    n2 = (Kinv @ np.hstack([pts2, np.ones((len(pts2), 1))]).T).T[:, :2]
+def recover_pose(E, pts1, pts2, K, K2=None):
+    """Pick the (R, t) candidate with the most points in front of both cameras (cheirality).
+    K is image 1's intrinsics; K2 is image 2's (defaults to K)."""
+    K2 = K if K2 is None else K2
+    n1 = (np.linalg.inv(K) @ np.hstack([pts1, np.ones((len(pts1), 1))]).T).T[:, :2]
+    n2 = (np.linalg.inv(K2) @ np.hstack([pts2, np.ones((len(pts2), 1))]).T).T[:, :2]
     P1 = np.hstack([np.eye(3), np.zeros((3, 1))])
     best = (None, None, -1)
     for R, t in decompose_essential(E):

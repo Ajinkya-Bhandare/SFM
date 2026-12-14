@@ -11,7 +11,7 @@ import numpy as np
 
 import prepared_data as pdx
 from loader_common import (DatasetLoader, IMAGE_EXTS, download, extract, list_images,
-                           select_cluster, write_colmap_text)
+                           select_cluster, tmp_dir, write_colmap_text)
 
 # ====================================================================== SQUID
 class SQUIDLoader(DatasetLoader):
@@ -24,23 +24,42 @@ class SQUIDLoader(DatasetLoader):
         "Nachsholim": ("https://www.dropbox.com/sh/3hxahxhhah4vi4s/AAB6OHhIFRrbH84iGV_ZxyGBa/Nachsholim?dl=1", "9.8GB"),
         "Satil":      ("https://www.dropbox.com/sh/3hxahxhhah4vi4s/AACYmvcbNepljTstKiHPRSNDa/Satil?dl=1", "5.8GB"),
     }
-    _SKIP = ("depth", "dist", "disp", "mask", "calib", "trans", "checker")
+    # Distance maps, calibration images, etc. "dist" only counts at the start of a word, so that
+    # undistorted photos (e.g. LFT_3875resizedUndistort.tif) are not skipped as distance maps.
+    _SKIP = re.compile(r"depth|(?<![a-z])dist|disp|mask|calib|trans|checker", re.IGNORECASE)
+    # Each photo comes as <stem>.tif (raw, with lens distortion) and <stem>resizedUndistort.tif
+    # (undistorted, half resolution).
+    _UNDISTORTED = "resizedundistort"
+    VARIANTS = ("undistorted", "raw")
 
     def _source(self, site):
-        # 1. An extracted site folder already in Drive.
-        folder = self.raw_dir() / site
-        if folder.exists() and list_images(folder):
-            return folder
-        # 2. The site zip in Drive (downloaded if missing), extracted to local disk.
+        # 1. An extracted site folder.
+        for raw in self.raw_dirs():
+            folder = raw / site
+            if folder.exists() and list_images(folder):
+                return folder
+        # 2. The site zip (downloaded if missing), extracted to scratch space.
         url, _ = self.SITES[site]
-        archive = download(url, self.raw_dir() / f"{site}.zip")
-        return extract(archive, Path("/content/tmp_squid") / site)
+        archive = self.find_raw(f"{site}.zip") or download(url, self.raw_dir() / f"{site}.zip")
+        return extract(archive, tmp_dir("squid") / site)
 
-    def _photos(self, folder):
-        # Keep the photographs: prefer TIF over JPG/PNG, and skip distance maps and calibration images.
-        imgs = [p for p in list_images(folder) if not any(s in p.stem.lower() for s in self._SKIP)]
+    def _photos(self, folder, variant="undistorted"):
+        """
+        The photographs: TIF preferred over JPG/PNG, distance maps and calibration images skipped.
+        variant "undistorted" takes the undistorted version of each photo where there is one
+        (the pipeline assumes a pinhole camera); "raw" takes the original photos only.
+        """
+        if variant not in self.VARIANTS:
+            raise ValueError(f"variant must be one of {self.VARIANTS}, not {variant!r}")
+        imgs = [p for p in list_images(folder) if not self._SKIP.search(p.stem)]
         tifs = [p for p in imgs if p.suffix.lower() in (".tif", ".tiff")]
-        return tifs or imgs
+        imgs = tifs or imgs
+        undist = {p.parent / p.stem.lower().replace(self._UNDISTORTED, ""): p
+                  for p in imgs if self._UNDISTORTED in p.stem.lower()}
+        raw = [p for p in imgs if self._UNDISTORTED not in p.stem.lower()]
+        if variant == "raw":
+            return raw or imgs
+        return [undist.get(p.parent / p.stem.lower(), p) for p in raw] if raw else imgs
 
     @staticmethod
     def to_8bit(img):
@@ -54,11 +73,13 @@ class SQUIDLoader(DatasetLoader):
         x = np.clip((x - lo) / max(hi - lo, 1e-6), 0, 1) ** (1 / 2.2)
         return (x * 255).round().astype(np.uint8)
 
-    def prepare(self, site, max_images=None):
-        if self.is_prepared(site):
-            print(f"squid/{site} is already prepared"); return
+    def prepare(self, site, max_images=None, variant="undistorted", scene=None):
+        """Prepared as squid/<site> (undistorted) or squid/<site>_raw, unless scene names it."""
+        scene = scene or (site if variant == "undistorted" else f"{site}_{variant}")
+        if self.is_prepared(scene):
+            print(f"squid/{scene} is already prepared"); return
         src = self._source(site)
-        photos = self._photos(src)
+        photos = self._photos(src, variant)
         if max_images:
             photos = photos[:max_images]
         if not photos:
@@ -72,6 +93,7 @@ class SQUIDLoader(DatasetLoader):
                 out = Path(tmp) / p.relative_to(src).with_suffix(".png")
                 out.parent.mkdir(parents=True, exist_ok=True)
                 cv2.imwrite(str(out), self.to_8bit(img))
-            n = pdx.import_scene(self.name, site, tmp, source=self.SITES[site][0],
-                                 notes="linear TIFs converted to 8-bit (percentile stretch, gamma 1/2.2); no ground-truth poses")
-        print(f"Prepared squid/{site}: {n} images (completeness results only, no poses)")
+            n = pdx.import_scene(self.name, scene, tmp, source=self.SITES[site][0],
+                                 notes=f"{variant} photos; linear TIFs converted to 8-bit "
+                                       "(percentile stretch, gamma 1/2.2); no ground-truth poses")
+        print(f"Prepared squid/{scene}: {n} {variant} images (completeness results only, no poses)")

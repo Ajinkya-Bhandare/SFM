@@ -63,7 +63,56 @@ class LOFTRDetector:
 
         return kp0_list, kp1_list, matches_list
 
+    def prepare(self, image):
+        """Grayscale image resized to the network input (sides a multiple of 32), plus the x/y scale.
+
+        The resize goes straight to the target size, and keypoints are mapped back with the exact
+        per-axis scale, so the multiple-of-32 rounding does not distort coordinates.
+        """
+        gray = image if image.ndim == 2 else cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
+        h, w = gray.shape[:2]
+        tw = max(32, int(round(w * self.scale_factor / 32)) * 32)
+        th = max(32, int(round(h * self.scale_factor / 32)) * 32)
+        resized = cv2.resize(gray, (tw, th), interpolation=cv2.INTER_AREA)
+        return resized, (tw / w, th / h)
+
+    def match_prepared(self, prep0, prep1):
+        """Match two outputs of prepare(). Returns (pts0 (M,2), pts1 (M,2), confidence (M,)) in
+        original-image pixels, already filtered by confidence_threshold."""
+        (img0, (sx0, sy0)), (img1, (sx1, sy1)) = prep0, prep1
+        tensor0 = torch.from_numpy(img0).float()[None, None, ...].to(self.device) / 255.0
+        tensor1 = torch.from_numpy(img1).float()[None, None, ...].to(self.device) / 255.0
+        with torch.inference_mode():
+            out = self.matcher({"image0": tensor0, "image1": tensor1})
+        mk0 = out["keypoints0"].cpu().numpy().astype("float32")
+        mk1 = out["keypoints1"].cpu().numpy().astype("float32")
+        conf = out["confidence"].cpu().numpy().astype("float32")
+        keep = conf > self.confidence_threshold
+        mk0, mk1, conf = mk0[keep], mk1[keep], conf[keep]
+        mk0[:, 0] /= sx0
+        mk0[:, 1] /= sy0
+        mk1[:, 0] /= sx1
+        mk1[:, 1] /= sy1
+        return mk0, mk1, conf
+
+    def match_arrays(self, img0, img1):
+        return self.match_prepared(self.prepare(img0), self.prepare(img1))
+
+    def match_images_legacy(self, img0_raw, img1_raw, plot_confidence_histogram=False):
+        """Original implementation, kept for reference: it stretches each image to a multiple of 32
+        and only undoes scale_factor, so coordinates are off by up to (31 / side) per axis."""
+        return self._match_images_stretch(img0_raw, img1_raw, plot_confidence_histogram)
+
     def match_images(self, img0_raw, img1_raw, plot_confidence_histogram=False):
+        mk0, mk1, conf = self.match_arrays(img0_raw, img1_raw)
+        if plot_confidence_histogram:
+            plt.hist(conf, bins=50)
+            plt.title("Histogram of LoFTR Match Confidence Scores (above threshold)")
+            plt.show()
+        kp0_list, kp1_list, matches_list = self.convert_loftr_to_cv2(mk0, mk1, conf)
+        return kp0_list, kp1_list, None, None, matches_list
+
+    def _match_images_stretch(self, img0_raw, img1_raw, plot_confidence_histogram=False):
         # Standardize dimensions to be a multiple of 32
         h0, w0 = (img0_raw.shape[0] // 32) * 32, (img0_raw.shape[1] // 32) * 32
         h1, w1 = (img1_raw.shape[0] // 32) * 32, (img1_raw.shape[1] // 32) * 32

@@ -15,6 +15,7 @@ Layout:
             images/                  only for conditions with modified images (sweep)
 """
 import hashlib
+import importlib.util
 import json
 import os
 import shutil
@@ -24,8 +25,87 @@ import cv2
 import numpy as np
 from scipy.spatial.transform import Rotation
 
-PROJECT = Path(os.environ.get("SFM_PROJECT", "/content/drive/MyDrive/sfm_project"))
-PREPARED = PROJECT / "datasets_prepared"
+
+# ------------------------------------------------------------------ environment (local / colab)
+# Every path the loaders use comes from here. Pick the environment with configure(env=...)
+# or the SFM_ENV variable ("local" or "colab"); left unset, Colab is detected automatically.
+# Each path can also be overridden with configure(...) or an environment variable:
+#   SFM_PROJECT    project folder
+#   SFM_DATA_ROOT  raw datasets, one folder per dataset (eth3d/, phototourism/, ...)
+#   SFM_PREPARED   prepared scenes (the format described above)
+#   SFM_TMP        scratch space for extracting archives
+def detect_env():
+    env = os.environ.get("SFM_ENV", "").strip().lower()
+    if env in ("local", "colab"):
+        return env
+    in_colab = "COLAB_RELEASE_TAG" in os.environ or importlib.util.find_spec("google.colab") is not None
+    return "colab" if in_colab else "local"
+
+
+def _local_project():
+    # The folder that contains sfm-learned-keypoints/: found from this file (run from the repository)
+    # or from the working directory (a notebook in the repository that wrote this file elsewhere).
+    for start in (Path(__file__).resolve().parent, Path.cwd().resolve()):
+        for d in (start, *start.parents):
+            if (d / "sfm-learned-keypoints").is_dir():
+                return d
+    return Path.cwd().resolve()
+
+
+def _defaults(env):
+    if env == "colab":
+        project = Path("/content/drive/MyDrive/sfm_project")
+        return {"project": project, "data_root": project / "datasets",
+                "prepared": project / "datasets_prepared", "tmp": Path("/content/tmp")}
+    project = _local_project()
+    # Scratch space sits next to the data (large archives), not in the system temp folder.
+    return {"project": project, "data_root": project / "data",
+            "prepared": project / "data_prepared", "tmp": project / "data" / "_tmp"}
+
+
+_SETTINGS = {}
+
+
+def configure(env=None, project=None, data_root=None, prepared=None, tmp=None):
+    """
+    Set the environment and paths. Arguments left as None keep their current value
+    (or the environment default on the first call). Changing env or project resets
+    the other paths to that environment's defaults unless they are given too.
+    Returns the active settings.
+    """
+    global PROJECT, PREPARED
+    reset = not _SETTINGS or env is not None or project is not None
+    if reset:
+        env = (env or os.environ.get("SFM_ENV") or detect_env()).lower()
+        if env == "auto":
+            env = detect_env()
+        if env not in ("local", "colab"):
+            raise ValueError(f"env must be 'local', 'colab' or 'auto', not {env!r}")
+        d = _defaults(env)
+        project = Path(project or os.environ.get("SFM_PROJECT") or d["project"])
+        if project != d["project"]:     # paths follow a custom project folder
+            d.update(data_root=project / d["data_root"].relative_to(d["project"]),
+                     prepared=project / d["prepared"].relative_to(d["project"]),
+                     tmp=project / d["tmp"].relative_to(d["project"]) if env == "local" else d["tmp"])
+        _SETTINGS.clear()
+        _SETTINGS.update(env=env, project=project,
+                         data_root=Path(os.environ.get("SFM_DATA_ROOT") or d["data_root"]),
+                         prepared=Path(os.environ.get("SFM_PREPARED") or d["prepared"]),
+                         tmp=Path(os.environ.get("SFM_TMP") or d["tmp"]))
+    for key, value in (("data_root", data_root), ("prepared", prepared), ("tmp", tmp)):
+        if value is not None:
+            _SETTINGS[key] = Path(value).expanduser()
+    PROJECT, PREPARED = _SETTINGS["project"], _SETTINGS["prepared"]
+    return dict(_SETTINGS)
+
+
+def settings():
+    """The active environment and paths."""
+    return dict(_SETTINGS)
+
+
+configure()
+
 IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".bmp", ".tif", ".tiff"}
 
 DATA_SEED = 0              # fixed, so every method sees identical data
@@ -78,16 +158,23 @@ def write_condition(root, condition, image_dir_rel, images, params=None):
 
 
 def import_scene(dataset, scene, image_src_dir, gt_dir=None, image_names=None,
-                 source="", notes="", unposed_names=None, single_camera=False):
+                 source="", notes="", unposed_names=None, single_camera=False, image_paths=None):
     """
     Copy a scene into the standard layout and create its 'clean' condition.
     image_src_dir: folder with the images (subfolders allowed)
     gt_dir:        folder with COLMAP-format cameras.txt and images.txt (optional)
     image_names:   restrict to these names, relative to image_src_dir (optional)
     unposed_names: extra images with no ground-truth pose (e.g. night queries)
-    single_camera: True if every image comes from the same camera (videos, ETH3D)
+    single_camera: True if every image comes from the same camera (videos)
+    image_paths:   {name: file} for images that are not all under image_src_dir
+                   (e.g. Aachen, whose images are split across two folders)
     """
     image_src_dir = Path(image_src_dir)
+    image_paths = {n: Path(p) for n, p in (image_paths or {}).items()}
+
+    def src(n):
+        return image_paths.get(n, image_src_dir / n)
+
     root = scene_root(dataset, scene)
     (root / "images").mkdir(parents=True, exist_ok=True)
 
@@ -97,7 +184,7 @@ def import_scene(dataset, scene, image_src_dir, gt_dir=None, image_names=None,
         for f in ["cameras.txt", "images.txt"]:
             shutil.copy2(Path(gt_dir) / f, root / "gt" / f)
         gt_names = read_colmap_images_txt(root / "gt" / "images.txt")
-        names = sorted(n for n in gt_names if (image_src_dir / n).exists())
+        names = sorted(n for n in gt_names if src(n).exists())
     elif image_names is not None:
         names = sorted(image_names)
     else:
@@ -107,7 +194,7 @@ def import_scene(dataset, scene, image_src_dir, gt_dir=None, image_names=None,
         names = sorted(set(names) & set(image_names))
     posed = set(names) if has_gt else set()
     for n in unposed_names or []:
-        if (image_src_dir / n).exists() and n not in names:
+        if src(n).exists() and n not in names:
             names.append(n)
     if not names:
         raise RuntimeError("No images found" + (" that also appear in the ground truth" if has_gt else ""))
@@ -116,7 +203,7 @@ def import_scene(dataset, scene, image_src_dir, gt_dir=None, image_names=None,
         dst = root / "images" / n
         if not dst.exists():
             dst.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(image_src_dir / n, dst)
+            shutil.copy2(src(n), dst)
 
     (root / "scene_info.json").write_text(json.dumps(
         {"dataset": dataset, "scene": scene, "has_gt": has_gt, "single_camera": single_camera,

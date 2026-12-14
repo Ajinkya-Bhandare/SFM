@@ -238,20 +238,26 @@ def compute_reprojection_errors(landmarks, poses, K):
     """Return {cam_idx: np.ndarray of pixel errors} for every landmark observation.
 
     Uses landmark.position and landmark.keypoints[cam] = (x, y). Points behind the camera are skipped.
+    K is one (3, 3) matrix or a {cam: (3, 3)} dict. One pass over the landmarks, then one
+    vectorized projection per camera.
     """
     from geometry import _reprojection_errors
+    X_by_cam, uv_by_cam = {}, {}
+    for lm in landmarks:
+        if lm.position is None:
+            continue
+        X = np.asarray(lm.position, dtype=float).reshape(3)
+        for cam, uv in lm.keypoints.items():
+            if cam in poses:
+                X_by_cam.setdefault(cam, []).append(X)
+                uv_by_cam.setdefault(cam, []).append(np.asarray(uv, dtype=float).reshape(2))
     per_cam = {}
     nan_error_count = 0
-    for cam, pose in poses.items():
-        X, uv = [], []
-        for lm in landmarks:
-            if lm.position is not None and cam in lm.keypoints:
-                X.append(np.asarray(lm.position, dtype=float).reshape(3))
-                uv.append(np.asarray(lm.keypoints[cam], dtype=float).reshape(2))
-        if not X:
-            continue
-        err = _reprojection_errors(K, (np.asarray(pose[0], float), np.asarray(pose[1], float)),
-                                   np.array(X), np.array(uv))
+    for cam in sorted(X_by_cam):
+        pose = poses[cam]
+        Kc = K[cam] if isinstance(K, dict) else K
+        err = _reprojection_errors(Kc, (np.asarray(pose[0], float), np.asarray(pose[1], float)),
+                                   np.array(X_by_cam[cam]), np.array(uv_by_cam[cam]))
         per_cam[cam] = err[np.isfinite(err)]
         nan_error_count += np.sum(np.isnan(err))
     print(f"Number of NaN reprojection errors: {nan_error_count}")
@@ -270,8 +276,9 @@ def plot_reprojection_errors(landmarks, poses, K, bins=50, clip_percentile=99.5,
     ax1.boxplot([per_cam[c] for c in cams], showfliers=False)
     ax1.plot(range(1, len(cams) + 1), mean, "o-", label="mean")
     ax1.plot(range(1, len(cams) + 1), rms, "s--", label="RMS")
-    ax1.set_xticks(range(1, len(cams) + 1))
-    ax1.set_xticklabels(cams, rotation=90)
+    step = max(1, len(cams) // 60)   # keep tick labels readable for hundreds of cameras
+    ax1.set_xticks(range(1, len(cams) + 1, step))
+    ax1.set_xticklabels(cams[::step], rotation=90)
     ax1.set_xlabel("camera"); ax1.set_ylabel("reprojection error (px)")
     ax1.set_title("Reprojection error per camera"); ax1.legend()
 

@@ -2,8 +2,9 @@
 Shared helpers for the dataset loaders: downloading, extracting, writing ground truth
 in COLMAP text format, choosing overlapping image clusters, and the common loader interface.
 
-Raw data lives in Google Drive under data_root()/<dataset>/. Every loader looks there
-first and downloads only when nothing is found.
+Raw data lives under data_root()/<dataset>/ (Google Drive on Colab, the project's data/
+folder locally; see prepared_data.configure). Every loader looks there first and downloads
+only when nothing is found.
 """
 import re
 import shutil
@@ -18,16 +19,31 @@ from scipy.spatial.transform import Rotation
 import prepared_data as pdx
 
 IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".tif", ".tiff"}
-_DATA_ROOT = [pdx.PROJECT / "datasets"]       # where raw datasets are stored in Drive
+_RAW_DIRS = {}          # per-dataset folder overrides, set with set_raw_dir()
+
+
+def configure(env=None, **paths):
+    """Choose 'local' or 'colab' and optionally override paths. See prepared_data.configure."""
+    return pdx.configure(env=env, **paths)
 
 
 def set_data_root(path):
-    """Change the Drive folder that holds the raw datasets."""
-    _DATA_ROOT[0] = Path(path)
+    """Change the folder that holds the raw datasets (one subfolder per dataset)."""
+    pdx.configure(data_root=path)
 
 
 def data_root():
-    return _DATA_ROOT[0]
+    return pdx.settings()["data_root"]
+
+
+def tmp_dir(name):
+    """Scratch folder for extracting archives (on local disk in Colab, next to the data locally)."""
+    return pdx.settings()["tmp"] / name
+
+
+def set_raw_dir(dataset, path):
+    """Use this folder as the raw data of one dataset, whatever it is called."""
+    _RAW_DIRS[dataset] = Path(path)
 
 
 # ====================================================================== shared helpers
@@ -111,13 +127,34 @@ def list_images(folder):
 
 # ====================================================================== base class
 class DatasetLoader:
-    """Common interface: every dataset has a raw folder in Drive and a prepare() step."""
+    """Common interface: every dataset has a raw folder and a prepare() step."""
     name = ""
     description = ""
     has_ground_truth = True
+    ALIASES = ()        # other folder names (relative to data_root) the raw data may be under
+
+    def raw_dirs(self):
+        """Every folder that may hold this dataset's raw data: the override from set_raw_dir(),
+        or those of <data_root>/<name> and <data_root>/<alias> that exist."""
+        if self.name in _RAW_DIRS:
+            return [_RAW_DIRS[self.name]]
+        root = data_root()
+        return [root / rel for rel in (self.name,) + tuple(self.ALIASES) if (root / rel).is_dir()]
 
     def raw_dir(self):
-        return data_root() / self.name
+        """The main raw folder (downloads go here): the first non-empty one of raw_dirs()."""
+        dirs = self.raw_dirs()
+        for d in dirs:
+            if any(d.iterdir()):
+                return d
+        return dirs[0] if dirs else data_root() / self.name
+
+    def find_raw(self, rel):
+        """First existing <raw folder>/<rel> over raw_dirs(), or None."""
+        for d in self.raw_dirs():
+            if (d / rel).exists():
+                return d / rel
+        return None
 
     def is_prepared(self, scene):
         return (pdx.scene_root(self.name, scene) / "conditions" / "clean" / "info.json").exists()
@@ -126,19 +163,19 @@ class DatasetLoader:
         return pdx.list_scenes(self.name)
 
     def raw_status(self):
-        """Short description of the raw data found in Drive."""
+        """Short description of the raw data found."""
         d = self.raw_dir()
         if not d.exists() or not any(d.iterdir()):
-            return "no raw data in Drive yet"
+            return "no raw data found yet"
         items = sorted(p.name for p in d.iterdir() if not p.name.endswith(".part"))
-        return f"{len(items)} item(s) in Drive: " + ", ".join(items[:6]) + (" ..." if len(items) > 6 else "")
+        return f"{len(items)} item(s) in {d}: " + ", ".join(items[:6]) + (" ..." if len(items) > 6 else "")
 
     def prepare(self, scene, **kwargs):
         raise NotImplementedError
 
 
 def status(loader):
-    """Raw data found in Drive and scenes already prepared, for one loader."""
+    """Raw data found and scenes already prepared, for one loader."""
     return {"dataset": loader.name, "description": loader.description,
             "ground truth": loader.has_ground_truth, "raw data": loader.raw_status(),
             "prepared scenes": ", ".join(loader.prepared_scenes()) or "none"}
