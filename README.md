@@ -1,35 +1,275 @@
-# SFM
+# Structure from Motion with Learned Keypoints and Detectors
 
-Structure-from-Motion pipeline: feature matching → F/E estimation → feature tracks → incremental pose recovery → GTSAM bundle adjustment → coloured point cloud (`.ply`).
+Course project, Northeastern University (Ajinkya Bhandare and Nishad Milind Rajhans).
 
-`v0.ipynb` is the interactive notebook; `sfm.py` is the same pipeline as a script, driven by a YAML config.
+An incremental Structure-from-Motion (SfM) pipeline written from scratch, used to compare four feature front ends: **SIFT**, **ORB**, **SuperPoint + LightGlue** and **LoFTR**. Every stage after matching is the same for all four, so differences in the results come from the features alone.
 
-## Running the script
+The pipeline takes a set of images and produces:
+
+1. feature matches between image pairs, checked with the fundamental matrix (normalized 8-point algorithm in RANSAC);
+2. feature tracks linking the same scene point across images;
+3. camera poses, registered one image at a time (EPnP + triangulation, with local and global bundle adjustment);
+4. a final GTSAM bundle adjustment, optionally refining the camera intrinsics;
+5. a coloured 3D point cloud, the cameras, and, when the scene has ground truth, a pose-accuracy evaluation.
+
+<p align="center">
+  <img src="docs/images/eth3d_sift_vs_loftr_reconstruction.png" width="850"><br>
+  <em>ETH3D courtyard reconstructed with SIFT (left) and LoFTR (right). Filled markers are registered cameras, open circles all ground-truth cameras.</em>
+</p>
+
+## Contents
+
+- [Repository layout](#repository-layout)
+- [Setup](#setup)
+- [Running the pipeline](#running-the-pipeline)
+- [Outputs and what to look at](#outputs-and-what-to-look-at)
+- [Configuration reference](#configuration-reference)
+
+## Repository layout
+
+| Path | What it is |
+|---|---|
+| `sfm.py` | Main script: runs the whole pipeline for one YAML config |
+| `sfm_c3vd_loftr.py` | Low-memory copy of `sfm.py`, used for C3VD + LoFTR |
+| `config/` | YAML configs, one folder per dataset |
+| `config_io.py` | Config loading, config hashing, lazy image loading |
+| `cameras.py`, `camera_io.py` | Camera groups and intrinsics; saving cameras (JSON / NPZ / COLMAP) and evaluating them against ground truth |
+| `matching.py` | Pair selection (exhaustive / sequential / retrieval / pairs file) and the HDF5 match cache |
+| `detectors/` | SIFT, ORB, SuperPoint + LightGlue and LoFTR wrappers; `presets.py` holds the `low` / `medium` / `high` settings |
+| `fund_mat.py`, `fund_mat_xp.py` | F / E estimation (normalized 8-point, RANSAC, Sampson distance); `_xp` runs batched RANSAC on NumPy or JAX |
+| `point_tracker.py`, `landmarks.py` | Feature tracks (union-find) and landmarks |
+| `geometry.py`, `incremental_ba.py` | Seed pair, triangulation, PnP registration, incremental reconstruction with local / global BA |
+| `gtsam_graph_builder.py` | GTSAM factor graphs for bundle adjustment |
+| `cache.py`, `sfm_utils.py`, `visualization.py` | Caches, PLY / track writers, plots |
+| `streamlit_visualizer.py` | Small Streamlit app to browse folders and view `.ply` files |
+| `sfm-learned-keypoints/` | Dataset loaders (ETH3D, PhotoTourism, Aachen, SQUID, C3VD, Mermaid) and their Colab notebooks; see its [README](sfm-learned-keypoints/README.md) |
+| `docs/images/` | Figures used in this README |
+
+Data (`data/`, `data_prepared/`), caches (`cache/`) and results (`outputs/`) are not stored in the repository.
+
+## Setup
+
+Requirements: Linux, Python 3.10, and an NVIDIA GPU for SuperPoint and LoFTR (SIFT and ORB run on the CPU). The results were produced on an Intel i9-14900HX with 32 GB of RAM and an RTX 4070 Laptop GPU (8 GB).
 
 ```bash
-python sfm.py --config config/afr/buddha_loftr.yaml
+# 1. Create and activate a virtual environment
+python3.10 -m venv ~/venvs/sfm
+source ~/venvs/sfm/bin/activate
+
+# 2. Install PyTorch (CUDA 12.6 build), then the other dependencies
+pip install torch --index-url https://download.pytorch.org/whl/cu126
+pip install "numpy<2" opencv-python kornia transformers gtsam scipy h5py pyyaml networkx \
+            joblib tqdm matplotlib plotly pandas pillow
+
+# 3. Optional extras
+pip install "jax[cuda12]"   # GPU RANSAC (the default backend); without it, pass --backend numpy
+pip install pycolmap        # only needed by the Aachen loader
 ```
 
-With all options:
+Versions used: torch 2.6 (CUDA 12.6), OpenCV 5.0, kornia 0.8.1, transformers 5.20, gtsam 4.2a9, JAX 0.6.2, NumPy 1.26, SciPy 1.14.
+
+Pretrained weights download automatically the first time they are used: SuperPoint (`magic-leap-community/superpoint` from Hugging Face), LightGlue and LoFTR (outdoor) through kornia, and DINOv2 (`facebook/dinov2-small`) only when `matching.strategy` is `retrieval`.
+
+## Running the pipeline
+
+Run every command from the repository root. Each run is described by one YAML config; the script prints its progress and, at the end, the folder its results were written to.
+
+**Basic command:**
 
 ```bash
-python sfm.py \
-    --config config/afr/buddha_loftr.yaml \
-    --cache-dir /media/ajax/AJINKYA/sfm/cache \
-    --backend jax \
-    --debug-pair 11 16 \
-    --check-pair 1 2 \
-    --log-level INFO
+python sfm.py --config <path/to/config.yaml>
+```
+
+**Run on a dataset scene.** Config names follow `config/<dataset>/<dataset>_<scene>_<detector>_<quality>[_<variant>].yaml`. The scene is prepared from the raw data in `data/<dataset>/` the first time it is used (see [Datasets](#running-on-the-project-datasets-eth3d-phototourism-aachen-squid-c3vd-mermaid)).
+
+```bash
+# ETH3D courtyard (38 images), SIFT, calibrated intrinsics held fixed
+python sfm.py --config config/eth3d/eth3d_courtyard_sift_med.yaml
+
+# Same scene with LoFTR
+python sfm.py --config config/eth3d/eth3d_courtyard_loftr_med.yaml
+
+# Same scene with SuperPoint + LightGlue, starting from a guessed focal length that bundle adjustment refines
+python sfm.py --config config/eth3d/eth3d_courtyard_superpoint_med_Kguess.yaml
+
+# Underwater (Mermaid, 120 images) and endoscopy (C3VD, 60 frames)
+python sfm.py --config config/mermaid/mermaid_sirene_orb_med.yaml
+python sfm.py --config config/c3vd/c3vd_desc_t4_a_sift_med_Kfixed.yaml
+```
+
+**Run on your own folder of images.** Copy an image-folder config (for example `config/afr/buddha_sift.yaml`), point it at your images, and run it. Images are read from `<data_root>/<dataset_name>/<sequence_name>/<paths.image_subdirectory>/`. Edit these keys:
+
+```yaml
+detector: 'SIFT'          # SIFT | ORB | SuperPoint | LOFTR
+feature_quality: 'medium' # low | medium | high | precise
+data_root: "/path/to/images"
+dataset_name: "my_dataset"
+sequence_name: "my_scene"
+camera:                   # optional; without a K the focal length is guessed and refined
+  cameras:
+    default:
+      K: [[1661.17, 0, 540], [0, 1661.17, 960], [0, 0, 1]]
+```
+
+```bash
+python sfm.py --config config/afr/my_scene_sift.yaml
+```
+
+**Run without JAX, or on the CPU only:**
+
+```bash
+python sfm.py --config config/eth3d/eth3d_courtyard_sift_med.yaml --backend numpy
+```
+
+**Low-memory run (C3VD + LoFTR).** LoFTR on C3VD produces about 2.9 million verified matches and ran out of memory in `sfm.py` on a 32 GB machine. `sfm_c3vd_loftr.py` takes the same arguments, frees memory between stages, and caps the final bundle adjustment:
+
+```bash
+python sfm_c3vd_loftr.py --config config/c3vd/c3vd_desc_t4_a_loftr_med_Kfixed.yaml
+python sfm_c3vd_loftr.py --config config/c3vd/c3vd_desc_t4_a_loftr_med_Kopt.yaml --final-ba-max-obs 1500000
+```
+
+The two C3VD LoFTR configs also use lighter bundle adjustment (`local_ba_window: 4`, `global_ba_every: 10`, `ba_max_iterations: 30`), and the K-optimized one tries 300 seed pairs instead of 30.
+
+**Reproduce the report.** The report runs every front end on three scenes, once with the intrinsics held fixed and once refined:
+
+```bash
+for det in sift orb superpoint loftr; do
+    python sfm.py -c config/eth3d/eth3d_courtyard_${det}_med.yaml          # K fixed
+    python sfm.py -c config/eth3d/eth3d_courtyard_${det}_med_Kguess.yaml   # K from f = 1.2 max(w, h), refined
+    python sfm.py -c config/mermaid/mermaid_sirene_${det}_med.yaml
+    python sfm.py -c config/mermaid/mermaid_sirene_${det}_med_Kguess.yaml
+done
+for det in sift orb superpoint; do
+    python sfm.py -c config/c3vd/c3vd_desc_t4_a_${det}_med_Kfixed.yaml     # K fixed
+    python sfm.py -c config/c3vd/c3vd_desc_t4_a_${det}_med_Kopt.yaml       # K refined from the calibration
+done
+python sfm_c3vd_loftr.py -c config/c3vd/c3vd_desc_t4_a_loftr_med_Kfixed.yaml
+python sfm_c3vd_loftr.py -c config/c3vd/c3vd_desc_t4_a_loftr_med_Kopt.yaml
+```
+
+Matches are cached per detector and scene, so the second setting reuses the first run's matches. Expect a few minutes per run for SIFT, ORB and SuperPoint, and one to two hours for LoFTR on C3VD and Mermaid.
+
+### Command-line options
+
+```bash
+python sfm.py --config config/eth3d/eth3d_courtyard_sift_med.yaml \
+    --cache-dir cache --backend jax --debug-pair 11 16 --check-pair 1 2 --log-level INFO
 ```
 
 | Argument | Default | Description |
 |---|---|---|
 | `--config`, `-c` | *(required)* | YAML config file |
-| `--cache-dir` | `cache_dir` in config, else `./cache` | Base directory for match / F-E caches (a per-config hash subfolder is created) |
+| `--cache-dir` | `cache_dir` in config, else `./cache` | Base directory for the match / F-E caches (a per-config hash subfolder is created) |
 | `--backend` | `jax` | Backend for F-matrix RANSAC (`numpy` or `jax`) |
-| `--debug-pair I J` | `11 16` | Image pair used for the keypoint and raw-match debug plots |
-| `--check-pair I J` | `1 2` | Image pair used for the F/E sanity check vs OpenCV and the epipolar-line plot |
+| `--debug-pair I J` | `11 16` | Image pair used for the keypoint and raw-match plots (falls back to the best-matched pair if this pair was not matched) |
+| `--check-pair I J` | `1 2` | Image pair used for the F/E check against OpenCV and the epipolar-line plot |
 | `--log-level` | `INFO` | `DEBUG`, `INFO`, `WARNING` or `ERROR` |
+| `--final-ba-max-obs` | `1500000` | `sfm_c3vd_loftr.py` only: most observations in the final BA (`0` = no cap) |
+
+## Outputs and what to look at
+
+Each run writes to `outputs/<run_hash>/`. The hash covers the whole config, so every distinct config gets its own folder, and rerunning the same config overwrites it. The examples below come from the LoFTR run on ETH3D courtyard (`config/eth3d/eth3d_courtyard_loftr_med.yaml`).
+
+```
+outputs/7293f604f72ff942785cbf37f719934a/
+├── point_cloud_eth3d_courtyard_LOFTR.ply        3D points with colour (189,138 points)
+├── cameras_eth3d_courtyard_LOFTR.json / .npz    poses, intrinsics and evaluation for every image
+├── colmap/                                      the same model in COLMAP text format
+│   ├── cameras.txt  images.txt  points3D.txt
+├── feature_tracks_eth3d_courtyard_LOFTR.json    which keypoints belong to which 3D point
+├── config.json                                  the resolved config and its match cache
+├── sfm_20261213_110820.log                      full log of the run
+├── 01_sample_image.png … 14_reprojection_errors_after_BA.png   step-by-step plots (below)
+└── 09/12/13_*.html                              interactive 3D views (open in a browser)
+```
+
+### Run summary (end of the log)
+
+When the scene has ground truth, the log ends with the pose evaluation, after aligning the reconstruction to the ground truth with a similarity transform:
+
+```
+Final bundle adjustment: 37 variable + 1 fixed cams, 189138 points, 550036 obs, 100 iters (267.1s)
+--- vs ground truth (38 registered images of 38 with GT) ---
+ATE (camera centres): RMSE 1.1099, median 0.3209, max 5.7843 (GT units; mean GT radius 4.4274)
+Relative rotation error [deg]: mean 9.251, median 0.037
+Relative translation angle [deg]: mean 4.735, median 0.061
+Pose AUC (registered pairs): @3=0.8734, @5=0.8845, @15=0.8941, @30=0.8965
+Pose AUC (all GT pairs, unregistered = fail): @3=0.8734, @5=0.8845, @15=0.8941, @30=0.8965
+Saved cameras (38/38 registered, 4 intrinsics group(s)) to .../cameras_eth3d_courtyard_LOFTR.json
+Run finished. Outputs in .../outputs/7293f604f72ff942785cbf37f719934a
+```
+
+- **Registered**: how many images got a camera pose. Unregistered images count as failures in the "all GT pairs" AUC.
+- **ATE**: distance between estimated and true camera centres, in ground-truth units; divide by the mean radius to compare scenes.
+- **Pose AUC @ X°**: area under the curve of the fraction of image pairs whose relative rotation and translation errors are both below the threshold, normalized to 0–1 (1 = every pair is perfect).
+
+### Cameras file
+
+`cameras_<sequence>_<detector>.json` holds one entry per image and one per camera group (the `.npz` has the same arrays):
+
+```json
+{
+  "sequence": "eth3d_courtyard", "method": "LOFTR",
+  "convention": "OpenCV; w2c: x_cam = R @ X + t",
+  "num_images": 38, "num_registered": 38,
+  "intrinsics": [{"name": "gt_camera_1", "width": 6205, "height": 4135, "num_images": 23,
+                  "K_source": "dataset", "optimized": false, "K_initial": [[...]], "K": [[...]]}, ...],
+  "cameras": [{"name": "dslr_images_undistorted/DSC_0286.JPG", "camera": "gt_camera_1",
+               "registered": true, "K": [[...]], "R": [[...]], "t": [...], "c2w": [[...]], "center": [...]}, ...],
+  "gt_eval": {"ate_rmse": 1.11, "ate_median": 0.32, "auc": {...}, "auc_all": {...},
+              "registration_rate": 1.0, "ate_per_image": [...], ...},
+  "seed": [5, 6], "num_pairs_matched": 703, "num_pairs_verified": 516,
+  "final_ba": {"points": 189138, "observations": 550036, ...}
+}
+```
+
+### Point cloud and COLMAP model
+
+The `.ply` file is plain ASCII (`x y z red green blue` per vertex) and opens in MeshLab, CloudCompare or Open3D (`pip install open3d`):
+
+```bash
+python -c "import open3d as o3d; o3d.visualization.draw_geometries([o3d.io.read_point_cloud('outputs/<run_hash>/point_cloud_eth3d_courtyard_LOFTR.ply')])"
+```
+
+`colmap/` is a standard COLMAP text model (one `PINHOLE` camera per camera group), so it can be opened in the COLMAP GUI (*File → Import model*) or loaded with `pycolmap.Reconstruction("outputs/<run_hash>/colmap")`.
+
+### Plots
+
+The numbered plots follow the pipeline. The most useful ones:
+
+**Verified matches** (drawn here from the final model: 200 of the 8,583 points that images DSC_0318 and DSC_0323 share). `03_raw_matches_*.png` and `06_epipolar_lines_*.png` show matches and epipolar lines for the `--debug-pair` and `--check-pair` images.
+
+<p align="center"><img src="docs/images/eth3d_loftr_matches.jpg" width="850"></p>
+
+**`05_F_inlier_count_matrix.png`**: verified matches for every image pair (log scale). Bright blocks are groups of overlapping images; dark rows are images that match nothing and will not register. `04_raw_match_count_matrix.png` is the same before RANSAC.
+
+<p align="center"><img src="docs/images/eth3d_loftr_inlier_matrix.png" width="850"></p>
+
+**`07_track_length_histogram.png`**: how many images see each 3D point. Long tracks constrain the reconstruction better; LoFTR produces many short tracks because its keypoints are re-detected for every pair.
+
+<p align="center"><img src="docs/images/eth3d_loftr_track_lengths.png" width="500"></p>
+
+**`14_reprojection_errors_after_BA.png`**: reprojection error per camera (left) and over all observations (right) after the final bundle adjustment. A median below about 1 px means the model fits the images; a camera that stands out (camera 12 here) is worth checking. `08_reprojection_errors_before_BA.png` is the same before the final BA.
+
+<p align="center"><img src="docs/images/eth3d_loftr_reprojection_after_ba.png" width="850"></p>
+
+All plots:
+
+| File | Shows |
+|---|---|
+| `01_sample_image.png` | One input image |
+| `02_keypoints_img*.png`, `03_raw_matches_*.png` | Keypoints and raw matches for the `--debug-pair` images |
+| `04_raw_match_count_matrix.png`, `05_F_inlier_count_matrix.png` | Match counts per pair, before and after F-RANSAC |
+| `06_epipolar_lines_*.png` | Epipolar lines for the `--check-pair` images |
+| `07_track_length_histogram.png` | Track lengths |
+| `08_reprojection_errors_before_BA.png`, `14_reprojection_errors_after_BA.png` | Reprojection errors before and after the final BA |
+| `09_point_cloud_before_BA.html`, `12_point_cloud_after_BA.html` | Interactive 3D point cloud (Plotly; open in a browser) |
+| `13_cameras_and_points_after_BA.html` | Interactive 3D view of the cameras and points |
+| `10_pose_displacement_histogram.png`, `11_landmark_displacement_histogram.png` | How far the final BA moved the cameras and points |
+
+`config_hashes.tsv` in the repository root maps each config file to its run hash. ETH3D images: [ETH3D benchmark](https://www.eth3d.net/) (Schöps et al., CVPR 2017).
+
+## Configuration reference
 
 ### Feature detection quality
 
@@ -215,22 +455,3 @@ matching:
 For large scenes, also use `pose_recovery.global_ba_growth: 1.2` instead of `global_ba_every`. It runs a global BA each time the model has grown by 20%, which is far fewer BAs than one every N cameras.
 
 The match cache depends only on the detector, images, pair selection and F-RANSAC settings. Changing K, camera grouping, pose recovery or BA settings reuses it.
-
-## Outputs
-
-Everything goes to `<output_dir>/<run_hash>/`. The run hash covers the whole config, so every distinct config gets its own folder, and `config.json` records the config and its match cache. `config_hashes.tsv` maps config files to run hashes (the note column gives the cache hash).
-
-- `point_cloud_<sequence>_<detector>.ply`: point cloud after bundle adjustment (RGB)
-- `cameras_<sequence>_<detector>.json` / `.npz`: for every image: camera group, whether it was registered, the refined `K` and `K_initial`, and the pose (`R`, `t` with `x_cam = R X + t`, `c2w`, centre). Also each group's initial and final K, and, when the scene has ground truth, a Sim(3)-aligned pose evaluation (ATE, relative rotation/translation errors, AUC) and the focal-length error. Same layout as `dvlt.py`
-- `colmap/`: COLMAP text model (`cameras.txt` with one PINHOLE camera per group, `images.txt` with 2D points, `points3D.txt` with tracks)
-- `feature_tracks_<sequence>_<detector>.json`: feature tracks
-- `sfm_<YYYYMMDD_HHMMSS>.log`: full log of the run. This includes output from the helper modules and GTSAM's optimizer, plus the traceback if the run fails
-- Numbered debug plots, in pipeline order:
-  - `01_sample_image.png`, `02_keypoints_img*.png`, `03_raw_matches_*.png`
-  - `04_raw_match_count_matrix.png`, `05_F_inlier_count_matrix.png`, `06_epipolar_lines_*.png`
-  - `07_track_length_histogram.png`
-  - `08_reprojection_errors_before_BA.png`, `09_point_cloud_before_BA.html`
-  - `10_pose_displacement_histogram.png` (camera-centre displacement), `11_landmark_displacement_histogram.png`
-  - `12_point_cloud_after_BA.html`, `13_cameras_and_points_after_BA.html`, `14_reprojection_errors_after_BA.png`
-
-The 3D plots are saved as interactive Plotly `.html` files. Open them in a browser.
